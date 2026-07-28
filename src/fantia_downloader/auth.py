@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 
+from fantia_downloader.browser_cookies import load_session_id_from_browser
 from fantia_downloader.util import load_session_id_from_file, parse_session_id
 
 logger = logging.getLogger(__name__)
@@ -66,19 +67,28 @@ def load_session_id_from_stdin() -> str:
 def resolve_session_id(
     *,
     cookies_file: Path | None = None,
+    cookies_from_browser: str | None = None,
     cookie: str | None = None,
     config_cookies_file: Path | None = None,
 ) -> tuple[str, str]:
     """セッション ID と採用したソース名を返す。
 
     優先順位:
-    1. --cookies-file（`-` は標準入力）
+    1. --cookies-from-browser / --cookies-file（`-` は標準入力）
+       ※ 同時指定は CLI 側で拒否する
     2. 環境変数 FANTIA_COOKIES_FILE
     3. 設定ファイルの cookies_file
     4. デフォルトパス（APPDATA / XDG）の cookies.txt
     5. 環境変数 FANTIA_SESSION_ID
     6. -c/--cookie（非推奨）
     """
+    if cookies_from_browser is not None:
+        try:
+            session_id = load_session_id_from_browser(cookies_from_browser)
+        except (ValueError, RuntimeError) as exc:
+            raise SystemExit(str(exc)) from exc
+        return session_id, f"--cookies-from-browser ({cookies_from_browser})"
+
     if cookies_file is not None:
         if str(cookies_file) == "-":
             session_id = load_session_id_from_stdin()
@@ -119,6 +129,7 @@ def resolve_session_id(
 
     raise SystemExit(
         "認証情報が必要である。次のいずれかを用意すること:\n"
+        f"  --cookies-from-browser BROWSER[:PROFILE]\n"
         f"  --cookies-file PATH\n"
         f"  環境変数 {ENV_COOKIES_FILE}\n"
         f"  設定ファイルの cookies_file（{default_config_dir() / 'config.toml'}）\n"

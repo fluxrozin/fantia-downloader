@@ -9,6 +9,7 @@ from pathlib import Path
 
 from fantia_downloader import __version__
 from fantia_downloader.auth import default_cookies_path, resolve_session_id
+from fantia_downloader.browser_cookies import supported_browsers
 from fantia_downloader.client import FantiaClient
 from fantia_downloader.config import (
     default_config_path,
@@ -33,6 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "例:\n"
             "  fantia-downloader https://fantia.jp/fanclubs/12345\n"
+            "  fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser chrome\n"
             "  fantia-downloader https://fantia.jp/posts/67890 --dry-run\n"
             "  fantia-downloader --init-config\n"
             "  fantia-downloader fanclub 12345\n"
@@ -64,6 +66,15 @@ def build_parser() -> argparse.ArgumentParser:
             "認証ファイル（Netscape cookies.txt または _session_id 値）。"
             f" 省略時は環境変数・設定・{default_cookies} の順で探す。"
             " '-' で標準入力"
+        ),
+    )
+    browsers = ", ".join(supported_browsers())
+    parser.add_argument(
+        "--cookies-from-browser",
+        metavar="BROWSER[:PROFILE]",
+        help=(
+            "ログイン済みブラウザから fantia.jp の _session_id を取得する"
+            f"（例: chrome, firefox, chrome:Profile 1）。対応: {browsers}"
         ),
     )
     parser.add_argument(
@@ -187,6 +198,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.cookies_file is not None and args.cookies_from_browser is not None:
+        parser.error(
+            "--cookies-file と --cookies-from-browser は同時に指定できない"
+        )
+
     if not args.targets:
         parser.error("TARGET（Fantia URL など）を指定すること。--init-config も可。")
 
@@ -222,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
 
     session_id, source = resolve_session_id(
         cookies_file=args.cookies_file,
+        cookies_from_browser=args.cookies_from_browser,
         cookie=args.cookie,
         config_cookies_file=config.cookies_file,
     )

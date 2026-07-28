@@ -352,7 +352,131 @@ def test_resolve_session_id_missing_raises(
         resolve_session_id()
         raise AssertionError("SystemExit が発生すべきである")
     except SystemExit as exc:
-        assert "認証情報" in str(exc)
+        msg = str(exc)
+        assert "認証情報" in msg
+        assert "--cookies-from-browser" in msg
+
+
+def test_parse_browser_spec() -> None:
+    from fantia_downloader.browser_cookies import parse_browser_spec
+
+    assert parse_browser_spec("chrome") == ("chrome", None)
+    assert parse_browser_spec("Chrome:Profile 1") == ("chrome", "Profile 1")
+    assert parse_browser_spec("  edge:Default  ") == ("edge", "Default")
+    with pytest.raises(ValueError):
+        parse_browser_spec("")
+    with pytest.raises(ValueError):
+        parse_browser_spec("chrome:")
+
+
+def test_load_session_id_from_browser_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fantia_downloader.browser_cookies import load_session_id_from_browser
+
+    class FakeRookie:
+        @staticmethod
+        def firefox(domains=None):
+            assert domains == ["fantia.jp"]
+            return [
+                {"name": "other", "value": "x", "domain": "fantia.jp"},
+                {"name": "_session_id", "value": "browser-secret", "domain": ".fantia.jp"},
+            ]
+
+    monkeypatch.setitem(__import__("sys").modules, "rookiepy", FakeRookie)
+    assert load_session_id_from_browser("firefox") == "browser-secret"
+
+
+def test_load_session_id_from_browser_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fantia_downloader.browser_cookies import load_session_id_from_browser
+
+    class FakeRookie:
+        @staticmethod
+        def chrome(domains=None):
+            return [{"name": "other", "value": "x", "domain": "fantia.jp"}]
+
+    monkeypatch.setitem(__import__("sys").modules, "rookiepy", FakeRookie)
+    with pytest.raises(ValueError, match="_session_id"):
+        load_session_id_from_browser("chrome")
+
+
+def test_load_session_id_from_browser_firefox_profile_rejected() -> None:
+    from fantia_downloader.browser_cookies import load_session_id_from_browser
+
+    with pytest.raises(ValueError, match="Chromium"):
+        load_session_id_from_browser("firefox:default-release")
+
+
+def test_load_session_id_from_browser_cdp_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fantia_downloader import browser_cookies as bc
+
+    class FakeRookie:
+        @staticmethod
+        def edge(domains=None):
+            raise RuntimeError(
+                "Chrome cookies from version v130 can be decrypted only when "
+                "running as admin due to appbound encryption!"
+            )
+
+    monkeypatch.setitem(__import__("sys").modules, "rookiepy", FakeRookie)
+    monkeypatch.setattr(
+        bc,
+        "_extract_cookies_via_cdp",
+        lambda browser, profile: [
+            {
+                "name": "_session_id",
+                "value": "cdp-secret",
+                "domain": "fantia.jp",
+            }
+        ],
+    )
+    assert bc.load_session_id_from_browser("edge") == "cdp-secret"
+
+
+def test_resolve_session_id_from_browser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "fantia_downloader.auth.load_session_id_from_browser",
+        lambda spec: "from-browser",
+    )
+    session_id, source = resolve_session_id(cookies_from_browser="firefox")
+    assert session_id == "from-browser"
+    assert "--cookies-from-browser" in source
+
+
+def test_cli_cookies_from_browser_and_file_conflict() -> None:
+    from fantia_downloader.cli import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "https://fantia.jp/posts/1",
+                "--cookies-file",
+                "cookies.txt",
+                "--cookies-from-browser",
+                "chrome",
+            ]
+        )
+    assert exc.value.code == 2
+
+
+def test_cli_parses_cookies_from_browser() -> None:
+    from fantia_downloader.cli import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "https://fantia.jp/fanclubs/1",
+            "--cookies-from-browser",
+            "chrome:Profile 1",
+        ]
+    )
+    assert args.cookies_from_browser == "chrome:Profile 1"
 
 
 def test_load_config_and_relative_paths(tmp_path: Path) -> None:

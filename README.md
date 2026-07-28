@@ -20,13 +20,35 @@ uv sync
 
 `_session_id` はアカウントへのフルアクセスと同等である。優先順位は次のとおりである。
 
-1. `--cookies-file PATH`（`-` で標準入力）
+1. `--cookies-from-browser` または `--cookies-file PATH`（`-` で標準入力）※同時指定不可
 2. 環境変数 `FANTIA_COOKIES_FILE`
 3. 設定ファイルの `cookies_file`
 4. デフォルトファイル
    - Windows: `%APPDATA%\fantia-downloader\cookies.txt`
    - その他: `~/.config/fantia-downloader/cookies.txt`
-5. 環境変数 `FANTIA_SESSION_ID`6. `-c/--cookie`（**非推奨**。シェル履歴・プロセス一覧に残る）
+5. 環境変数 `FANTIA_SESSION_ID`
+6. `-c/--cookie`（**非推奨**。シェル履歴・プロセス一覧に残る）
+
+### ブラウザから取得（推奨）
+
+ログイン済みのブラウザから直接 `_session_id` を読む。
+
+```bash
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser chrome
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser firefox
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser "chrome:Profile 1"
+```
+
+対応ブラウザ例: `chrome`, `chromium`, `edge`, `brave`, `firefox`, `opera`, `opera-gx`, `vivaldi`, `librewolf`, `arc`。
+
+注意:
+
+- 対象ブラウザで [Fantia](https://fantia.jp) にログイン済みであること
+- Windows の Chrome / Edge 系は App-Bound 暗号化のため、初回は CDP フォールバック（プロファイル一時コピー）を使う。**対象ブラウザを完全終了**してから実行すること（起動中は Cookie DB をコピーできない）
+- Firefox は比較的取りやすく、ブラウザ起動中でも取得できることが多い
+- プロファイル指定（`BROWSER:PROFILE`）は Chromium 系のみ対応である
+
+失敗する場合は、次の「ファイルの用意」で cookies.txt を渡すこと。
 
 ### ファイルの用意
 
@@ -60,6 +82,7 @@ Windows でも他ユーザーから読めないよう、ファイルのアクセ
 常用する保存先や cookies パスは TOML 設定に書ける。秘密そのもの（`_session_id`）は書かず、ファイルパスだけを書く。
 
 場所:
+
 - Windows: `%APPDATA%\fantia-downloader\config.toml`
 - その他: `~/.config/fantia-downloader/config.toml`
 
@@ -110,6 +133,7 @@ uv run fantia-downloader \
 
 ```bash
 uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-file cookies.txt
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser chrome
 ```
 
 環境変数:
@@ -138,19 +162,20 @@ uv run fantia-downloader post 67890
 
 主なオプション:
 
-| オプション | 説明 |
-|---|---|
-| `--config` | 設定ファイルのパス |
-| `--init-config` | サンプル設定を作成して終了 |
-| `--cookies-file` | 認証ファイル（`-` で標準入力）。省略時は上記優先順位で解決 |
-| `-o/--output` | 保存先（default: 設定または `downloads`） |
-| `--concurrency` | メディア同時ダウンロード数（default: 設定または 2） |
-| `--interval` | リクエスト間隔秒（default: 設定または 0.5） |
-| `--max-pages` | 一覧ページ上限（default: 設定または 500） |
-| `--dry-run` | 取得計画のみ表示 |
-| `--include-thumb` | 投稿サムネイルも保存する |
-| `--no-metadata` | `metadata.json` を書かない |
-| `-v/--verbose` | デバッグログ |
+| オプション               | 説明                                                                         |
+| ------------------------ | ---------------------------------------------------------------------------- |
+| `--config`               | 設定ファイルのパス                                                           |
+| `--init-config`          | サンプル設定を作成して終了                                                   |
+| `--cookies-file`         | 認証ファイル（`-` で標準入力）。省略時は上記優先順位で解決                   |
+| `--cookies-from-browser` | ログイン済みブラウザから `_session_id` を取得（`--cookies-file` と同時不可） |
+| `-o/--output`            | 保存先（default: 設定または `downloads`）                                    |
+| `--concurrency`          | メディア同時ダウンロード数（default: 設定または 2）                          |
+| `--interval`             | リクエスト間隔秒（default: 設定または 0.5）                                  |
+| `--max-pages`            | 一覧ページ上限（default: 設定または 500）                                    |
+| `--dry-run`              | 取得計画のみ表示                                                             |
+| `--include-thumb`        | 投稿サムネイルも保存する                                                     |
+| `--no-metadata`          | `metadata.json` を書かない                                                   |
+| `-v/--verbose`           | デバッグログ                                                                 |
 
 ## 保存先の例
 
