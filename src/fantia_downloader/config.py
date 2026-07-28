@@ -31,6 +31,7 @@ class AppConfig:
     max_pages: int | None = None
     include_thumb: bool | None = None
     save_metadata: bool | None = None
+    hash_max_bytes: int | None = None
     source: str | None = None
 
 
@@ -81,6 +82,11 @@ def load_config(path: Path | None = None) -> AppConfig:
     if "save_metadata" in raw:
         cfg.save_metadata = _as_bool(raw["save_metadata"], "save_metadata")
 
+    if "hash_max_bytes" in raw:
+        cfg.hash_max_bytes = int(raw["hash_max_bytes"])
+        if cfg.hash_max_bytes < 1:
+            raise ValueError("hash_max_bytes は 1 以上である")
+
     logger.info("設定ファイルを読み込んだ: %s", config_path)
     return cfg
 
@@ -121,6 +127,9 @@ include_thumb = false
 
 # metadata.json を保存する
 save_metadata = true
+
+# このバイト数を超えるファイルはダウンロード時 sha256 を省略する（未設定なら全件）
+# hash_max_bytes = 104857600
 """
 
 

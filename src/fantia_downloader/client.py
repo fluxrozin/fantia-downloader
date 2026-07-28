@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import time
@@ -136,11 +137,44 @@ class FantiaClient:
             raise ValueError(f"投稿 {post_id} の応答に post が無い")
         return post
 
-    def download_to_file(self, url: str, dest: Path) -> dict[str, str]:
+    def probe_media_headers(self, url: str) -> dict[str, str] | None:
+        """可能なら HEAD でメディアメタを取得する。失敗時は None。"""
+        validate_media_url(url)
+        self._begin_request()
+        try:
+            response = self._client.request(
+                "HEAD",
+                url,
+                headers={
+                    "Accept": "*/*",
+                    "Referer": f"{ROOT}/",
+                },
+                timeout=self._download_timeout,
+                follow_redirects=True,
+            )
+        except httpx.TransportError as exc:
+            logger.debug("HEAD 失敗: %s (%s)", redact_url(url), exc)
+            return None
+        if response.status_code >= 400:
+            logger.debug("HEAD HTTP %s: %s", response.status_code, redact_url(url))
+            return None
+        return _extract_media_headers(response)
+
+    def download_to_file(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        compute_sha256: bool = True,
+        hash_max_bytes: int | None = None,
+    ) -> dict[str, str]:
         """メディアをストリーミングで dest に保存する。
 
         応答ボディはメモリに載せない。リクエスト開始間隔だけロックで制御する。
         Content-Type / 最終 URL は書き込み前に検証する。
+        条件付きヘッダで 304 のときは not_modified=1 を返す。
         """
         validate_media_url(url)
         last_error: Exception | None = None
@@ -148,18 +182,35 @@ class FantiaClient:
             wait_before_retry: float | None = None
             self._begin_request()
             try:
+                req_headers = {
+                    "Accept": "*/*",
+                    "Referer": f"{ROOT}/",
+                }
+                if etag:
+                    req_headers["If-None-Match"] = etag
+                if last_modified:
+                    req_headers["If-Modified-Since"] = last_modified
+
                 with self._client.stream(
                     "GET",
                     url,
-                    headers={
-                        "Accept": "*/*",
-                        "Referer": f"{ROOT}/",
-                    },
+                    headers=req_headers,
                     timeout=self._download_timeout,
                     follow_redirects=True,
                 ) as response:
                     status = response.status_code
                     safe_url = redact_url(str(response.url) if response.url else url)
+                    if status == 304:
+                        response.read()
+                        return {
+                            "not_modified": "1",
+                            "content-type": "",
+                            "content-length": "",
+                            "etag": etag or "",
+                            "last-modified": last_modified or "",
+                            "sha256": "",
+                            "written": "0",
+                        }
                     if status == 401:
                         raise AuthenticationError(f"認証失敗 (401): {safe_url}")
                     if status == 403:
@@ -191,19 +242,25 @@ class FantiaClient:
                         raise PermanentDownloadError(f"HTTP {status}: {safe_url}")
                     else:
                         _assert_media_response(response, url)
-                        headers = {
-                            "content-type": response.headers.get("content-type", ""),
-                            "content-length": response.headers.get(
-                                "content-length", ""
-                            ),
-                        }
+                        headers = _extract_media_headers(response)
+                        digest = hashlib.sha256() if compute_sha256 else None
                         written = 0
+                        hashing = compute_sha256
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         with dest.open("wb") as fh:
                             for chunk in response.iter_bytes(chunk_size=256 * 1024):
                                 if chunk:
                                     fh.write(chunk)
                                     written += len(chunk)
+                                    if hashing and digest is not None:
+                                        if (
+                                            hash_max_bytes is not None
+                                            and written > hash_max_bytes
+                                        ):
+                                            hashing = False
+                                            digest = None
+                                        else:
+                                            digest.update(chunk)
                             fh.flush()
                             os.fsync(fh.fileno())
 
@@ -219,6 +276,11 @@ class FantiaClient:
                                 raise RetryableDownloadError(
                                     f"サイズ不一致: expected={expected} actual={written}"
                                 )
+                        headers["written"] = str(written)
+                        headers["sha256"] = (
+                            digest.hexdigest() if digest is not None else ""
+                        )
+                        headers["not_modified"] = "0"
                         return headers
             except (PermanentDownloadError, AuthenticationError):
                 raise
@@ -461,7 +523,6 @@ def validate_media_url(url: str) -> None:
     if host in _ALLOWED_MEDIA_HOSTS or host.endswith(_ALLOWED_MEDIA_HOST_SUFFIXES):
         return
 
-    # Fantia 外 CDN は Cookie を送らない前提で HTTPS のみ許可する
     logger.debug("Fantia 外ホストへのメディア取得を許可する: %s", host)
 
 
@@ -483,7 +544,7 @@ def extract_csrf_token(html: str) -> str | None:
     parser = _CsrfMetaParser()
     try:
         parser.feed(html)
-    except Exception:  # noqa: BLE001 - 壊れた HTML でも token 無しとして扱う
+    except Exception:  # noqa: BLE001
         return parser.token
     return parser.token
 
@@ -502,6 +563,15 @@ class _CsrfMetaParser(HTMLParser):
         content = mapping.get("content", "").strip()
         if content:
             self.token = content
+
+
+def _extract_media_headers(response: httpx.Response) -> dict[str, str]:
+    return {
+        "content-type": response.headers.get("content-type", ""),
+        "content-length": response.headers.get("content-length", ""),
+        "etag": response.headers.get("etag", ""),
+        "last-modified": response.headers.get("last-modified", ""),
+    }
 
 
 def _assert_media_response(response: httpx.Response, request_url: str) -> None:

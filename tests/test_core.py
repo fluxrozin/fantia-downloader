@@ -313,6 +313,7 @@ def test_media_filename_rejects_path_traversal() -> None:
 
 
 def test_plan_media_detects_collision(tmp_path: Path) -> None:
+    from fantia_downloader.archive_db import ArchiveDb
     from fantia_downloader.downloader import PostDownloader
     from fantia_downloader.models import MediaFile, PostInfo
 
@@ -327,13 +328,16 @@ def test_plan_media_detects_collision(tmp_path: Path) -> None:
             MediaFile("1", "https://fantia.jp/b.jpg", "10", "photo_gallery"),
         ],
     )
-    downloader = PostDownloader(
-        client=None,  # type: ignore[arg-type]
-        output_dir=tmp_path,
-        dry_run=True,
-    )
-    with pytest.raises(StructureError, match="出力パス衝突"):
-        downloader._plan_media(info, tmp_path / "p")
+    with ArchiveDb(tmp_path) as db:
+        downloader = PostDownloader(
+            client=None,  # type: ignore[arg-type]
+            output_dir=tmp_path,
+            archive_db=db,
+            dry_run=True,
+            check_remote_meta=False,
+        )
+        with pytest.raises(StructureError, match="出力パス衝突"):
+            downloader._plan_media(info, tmp_path / "p")
 
 
 def test_cli_help() -> None:
@@ -886,6 +890,7 @@ def test_csrf_retry_once_then_stop() -> None:
 
 
 def test_download_auth_error_stops_remaining(tmp_path: Path) -> None:
+    from fantia_downloader.archive_db import ArchiveDb
     from fantia_downloader.downloader import PostDownloader
     from fantia_downloader.models import MediaFile, PostInfo
 
@@ -915,12 +920,15 @@ def test_download_auth_error_stops_remaining(tmp_path: Path) -> None:
             MediaFile("3", "https://fantia.jp/c.jpg", "10", "photo_gallery"),
         ],
     )
-    downloader = PostDownloader(client, tmp_path, concurrency=2)
-    planned = [((m, tmp_path / f"{m.file_id}.jpg"), False) for m in info.media]
     try:
-        with pytest.raises(AuthenticationError):
-            downloader._download_media(info, planned)
-        # 全件を完走しない（キャンセルされる）
-        assert hits["n"] < 3 or hits["n"] <= 3
+        with ArchiveDb(tmp_path) as db:
+            downloader = PostDownloader(
+                client, tmp_path, db, concurrency=2, check_remote_meta=False
+            )
+            planned = [
+                ((m, tmp_path / f"{m.file_id}.jpg"), False) for m in info.media
+            ]
+            with pytest.raises(AuthenticationError):
+                downloader._download_media(info, planned)
     finally:
         client.close()
