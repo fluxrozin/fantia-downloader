@@ -5,20 +5,42 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-import warnings
 from pathlib import Path
 
 from fantia_downloader import __version__
+from fantia_downloader.auth import default_cookies_path, resolve_session_id
 from fantia_downloader.client import FantiaClient
+from fantia_downloader.config import (
+    default_config_path,
+    load_config,
+    write_example_config,
+)
 from fantia_downloader.crawler import DEFAULT_MAX_PAGES, iter_fanclub_post_ids
 from fantia_downloader.downloader import PostDownloader
 from fantia_downloader.errors import AuthenticationError, StructureError
-from fantia_downloader.util import load_session_id_from_file, parse_session_id
+from fantia_downloader.urls import DownloadTarget, TargetKind, parse_cli_targets
 
 
-def _shared_parser() -> argparse.ArgumentParser:
-    """各サブコマンドで共通のオプション。"""
-    parser = argparse.ArgumentParser(add_help=False)
+def build_parser() -> argparse.ArgumentParser:
+    default_cookies = default_cookies_path()
+    default_config = default_config_path()
+    parser = argparse.ArgumentParser(
+        prog="fantia-downloader",
+        description=(
+            "Fantia のファンクラブ投稿画像を一括ダウンロードする。"
+            " 第一引数には Fantia URL を渡す。"
+        ),
+        epilog=(
+            "例:\n"
+            "  fantia-downloader https://fantia.jp/fanclubs/12345\n"
+            "  fantia-downloader https://fantia.jp/posts/67890 --dry-run\n"
+            "  fantia-downloader --init-config\n"
+            "  fantia-downloader fanclub 12345\n"
+            "  fantia-downloader post 67890"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
         "-v",
         "--verbose",
@@ -26,37 +48,52 @@ def _shared_parser() -> argparse.ArgumentParser:
         help="デバッグログを出力する",
     )
     parser.add_argument(
+        "--config",
+        type=Path,
+        help=f"設定ファイルのパス (default: {default_config})",
+    )
+    parser.add_argument(
+        "--init-config",
+        action="store_true",
+        help=f"サンプル設定ファイルを {default_config} に作成して終了する",
+    )
+    parser.add_argument(
         "--cookies-file",
         type=Path,
-        help="認証ファイル（Netscape cookies.txt または _session_id 値）",
+        help=(
+            "認証ファイル（Netscape cookies.txt または _session_id 値）。"
+            f" 省略時は環境変数・設定・{default_cookies} の順で探す。"
+            " '-' で標準入力"
+        ),
     )
     parser.add_argument(
         "-c",
         "--cookie",
-        help=argparse.SUPPRESS,  # 非推奨。シェル履歴に残るため非表示
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
-        default=Path("downloads"),
-        help="保存先ディレクトリ (default: downloads)",
+        default=None,
+        help="保存先ディレクトリ (default: 設定ファイルまたは downloads)",
     )
     parser.add_argument(
         "--concurrency",
         type=int,
-        default=2,
-        help="メディア同時ダウンロード数 (default: 2)",
+        default=None,
+        help="メディア同時ダウンロード数 (default: 設定ファイルまたは 2)",
     )
     parser.add_argument(
         "--interval",
         type=float,
-        default=0.5,
-        help="リクエスト間隔秒 (default: 0.5)",
+        default=None,
+        help="リクエスト間隔秒 (default: 設定ファイルまたは 0.5)",
     )
     parser.add_argument(
         "--include-thumb",
         action="store_true",
+        default=None,
         help="投稿サムネイルも保存する",
     )
     parser.add_argument(
@@ -69,67 +106,60 @@ def _shared_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="ダウンロードせず取得計画のみ表示する",
     )
-    return parser
-
-
-def build_parser() -> argparse.ArgumentParser:
-    shared = _shared_parser()
-    parser = argparse.ArgumentParser(
-        prog="fantia-downloader",
-        description="Fantia のファンクラブ投稿画像を一括ダウンロードする",
-    )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    fanclub = sub.add_parser(
-        "fanclub",
-        parents=[shared],
-        help="ファンクラブ単位で一括ダウンロードする",
-    )
-    fanclub.add_argument("fanclub_id", help="ファンクラブ ID")
-    fanclub.add_argument(
+    parser.add_argument(
         "-l",
         "--limit",
         type=int,
         default=None,
-        help="処理する投稿数の上限",
+        help="ファンクラブ処理時の投稿数上限",
     )
-    fanclub.add_argument(
+    parser.add_argument(
         "--max-pages",
         type=int,
-        default=DEFAULT_MAX_PAGES,
-        help=f"一覧ページの上限 (default: {DEFAULT_MAX_PAGES})",
+        default=None,
+        help=(
+            "ファンクラブ一覧ページの上限 "
+            f"(default: 設定ファイルまたは {DEFAULT_MAX_PAGES})"
+        ),
     )
-
-    post = sub.add_parser(
-        "post",
-        parents=[shared],
-        help="単一投稿をダウンロードする",
+    parser.add_argument(
+        "targets",
+        nargs="*",
+        metavar="TARGET",
+        help=(
+            "Fantia URL（fanclubs / posts）。"
+            "互換として fanclub <id> / post <id> も可"
+        ),
     )
-    post.add_argument("post_id", help="投稿 ID")
-
     return parser
 
 
-def resolve_session_id(args: argparse.Namespace) -> str:
-    if args.cookies_file:
-        return load_session_id_from_file(args.cookies_file)
-    if args.cookie:
-        warnings.warn(
-            "-c/--cookie は非推奨である。シェル履歴に残るため "
-            "--cookies-file を使うこと。",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        logging.warning(
-            "-c/--cookie は非推奨である。--cookies-file の使用を推奨する。"
-        )
-        return parse_session_id(args.cookie)
-    raise SystemExit(
-        "認証情報が必要である。--cookies-file に cookies.txt または "
-        "_session_id を書いたファイルを指定すること。"
-    )
+def _run_target(
+    downloader: PostDownloader,
+    client: FantiaClient,
+    target: DownloadTarget,
+    *,
+    limit: int | None,
+    max_pages: int,
+) -> None:
+    logging.info("対象: %s (%s %s)", target.source, target.kind.value, target.id)
+    if target.kind == TargetKind.POST:
+        downloader.process_post(target.id)
+        return
+
+    for post_id in iter_fanclub_post_ids(
+        client,
+        target.id,
+        limit=limit,
+        max_pages=max_pages,
+    ):
+        try:
+            downloader.process_post(post_id)
+        except AuthenticationError:
+            raise
+        except Exception:
+            logging.exception("投稿 %s の処理に失敗した", post_id)
+            downloader.stats.failed += 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -141,41 +171,82 @@ def main(argv: list[str] | None = None) -> int:
         format="%(levelname)s %(message)s",
     )
 
-    session_id = resolve_session_id(args)
-    output_dir: Path = args.output
+    if args.init_config:
+        try:
+            path = write_example_config(args.config)
+        except FileExistsError as exc:
+            logging.error("%s。上書きしない。", exc)
+            return 1
+        logging.info("サンプル設定を作成した: %s", path)
+        logging.info(
+            "cookies.txt を同じディレクトリに置き、output などを編集すること。"
+        )
+        return 0
+
+    if not args.targets:
+        parser.error("TARGET（Fantia URL など）を指定すること。--init-config も可。")
+
+    try:
+        config = load_config(args.config)
+    except ValueError as exc:
+        logging.error("設定ファイルの読み込みに失敗した: %s", exc)
+        return 1
+
+    try:
+        targets = parse_cli_targets(list(args.targets))
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    output_dir = args.output or config.output or Path("downloads")
+    concurrency = args.concurrency if args.concurrency is not None else (
+        config.concurrency if config.concurrency is not None else 2
+    )
+    interval = args.interval if args.interval is not None else (
+        config.interval if config.interval is not None else 0.5
+    )
+    max_pages = args.max_pages if args.max_pages is not None else (
+        config.max_pages if config.max_pages is not None else DEFAULT_MAX_PAGES
+    )
+    include_thumb = (
+        True
+        if args.include_thumb
+        else (config.include_thumb if config.include_thumb is not None else False)
+    )
+    save_metadata = False if args.no_metadata else (
+        config.save_metadata if config.save_metadata is not None else True
+    )
+
+    session_id, source = resolve_session_id(
+        cookies_file=args.cookies_file,
+        cookie=args.cookie,
+        config_cookies_file=config.cookies_file,
+    )
+    logging.info("認証情報のソース: %s", source)
+    logging.info("保存先: %s", output_dir)
+
     if not args.dry_run:
         output_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        with FantiaClient(session_id, request_interval=args.interval) as client:
+        with FantiaClient(session_id, request_interval=interval) as client:
             client.ensure_session()
             downloader = PostDownloader(
                 client,
                 output_dir,
-                concurrency=args.concurrency,
-                include_thumb=args.include_thumb,
-                save_metadata=not args.no_metadata,
+                concurrency=concurrency,
+                include_thumb=include_thumb,
+                save_metadata=save_metadata,
                 dry_run=args.dry_run,
             )
 
-            if args.command == "post":
-                downloader.process_post(str(args.post_id))
-            elif args.command == "fanclub":
-                for post_id in iter_fanclub_post_ids(
+            for target in targets:
+                _run_target(
+                    downloader,
                     client,
-                    str(args.fanclub_id),
+                    target,
                     limit=args.limit,
-                    max_pages=args.max_pages,
-                ):
-                    try:
-                        downloader.process_post(post_id)
-                    except AuthenticationError:
-                        raise
-                    except Exception:
-                        logging.exception("投稿 %s の処理に失敗した", post_id)
-                        downloader.stats.failed += 1
-            else:
-                parser.error(f"未知のコマンド: {args.command}")
+                    max_pages=max_pages,
+                )
 
             downloader.plan.log_summary()
             stats = downloader.stats

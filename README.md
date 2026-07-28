@@ -8,7 +8,7 @@ Fantia のファンクラブ投稿画像を一括ダウンロードする Python
 
 - Python 3.12+
 - [uv](https://github.com/astral-sh/uv)（推奨）
-- Fantia にログイン済みの `_session_id`（ファイル経由）
+- Fantia にログイン済みの `_session_id`
 
 ## インストール
 
@@ -16,58 +16,137 @@ Fantia のファンクラブ投稿画像を一括ダウンロードする Python
 uv sync
 ```
 
-## 認証情報の用意
+## 認証情報の渡し方
+
+`_session_id` はアカウントへのフルアクセスと同等である。優先順位は次のとおりである。
+
+1. `--cookies-file PATH`（`-` で標準入力）
+2. 環境変数 `FANTIA_COOKIES_FILE`
+3. 設定ファイルの `cookies_file`
+4. デフォルトファイル
+   - Windows: `%APPDATA%\fantia-downloader\cookies.txt`
+   - その他: `~/.config/fantia-downloader/cookies.txt`
+5. 環境変数 `FANTIA_SESSION_ID`6. `-c/--cookie`（**非推奨**。シェル履歴・プロセス一覧に残る）
+
+### ファイルの用意
 
 1. ブラウザで [Fantia](https://fantia.jp) にログインする
-2. Cookie `_session_id` を次のいずれかのファイルに保存する
-   - Netscape 形式の `cookies.txt`
+2. Cookie `_session_id` を次のいずれかの形式で保存する
+   - Netscape 形式の `cookies.txt`（推奨。拡張で fantia.jp のみエクスポート可）
    - `_session_id` の値だけを書いたテキストファイル
-3. `--cookies-file` でそのパスを渡す
+3. デフォルトパスに置くか、`--cookies-file` / `FANTIA_COOKIES_FILE` で渡す
 
 ```bash
-# 例: 値だけのファイル
-echo YOUR_SESSION_ID > cookies.txt
+# 値だけのファイル例（デフォルトパスへ）
+# Windows PowerShell:
+#   New-Item -ItemType Directory -Force "$env:APPDATA\fantia-downloader"
+#   Set-Content "$env:APPDATA\fantia-downloader\cookies.txt" "YOUR_SESSION_ID"
+mkdir -p ~/.config/fantia-downloader
+echo YOUR_SESSION_ID > ~/.config/fantia-downloader/cookies.txt
+chmod 600 ~/.config/fantia-downloader/cookies.txt
 ```
 
-`-c/--cookie` は非推奨である（シェル履歴・プロセス一覧に残る）。
+Windows でも他ユーザーから読めないよう、ファイルのアクセス権を制限すること。
 
-`_session_id` は期限切れになる。認証エラーが続く場合は値を取り直すこと。
+### 運用上の注意
+
+- cookies ファイルを git・共有フォルダ・クラウド同期の公開領域に置かない
+- `_session_id` をチャットや Issue に貼らない
+- 期限切れ時はブラウザ再ログインのうえ再エクスポートする
+- `FANTIA_SESSION_ID` は子プロセスや CI ログに漏れやすい。常用はファイル方式を推奨する
+
+## 設定ファイル
+
+常用する保存先や cookies パスは TOML 設定に書ける。秘密そのもの（`_session_id`）は書かず、ファイルパスだけを書く。
+
+場所:
+- Windows: `%APPDATA%\fantia-downloader\config.toml`
+- その他: `~/.config/fantia-downloader/config.toml`
+
+サンプル作成:
+
+```bash
+uv run fantia-downloader --init-config
+```
+
+例:
+
+```toml
+cookies_file = "cookies.txt"
+# UNC はスラッシュ推奨（"\fantia" の \f が制御文字になるため）
+output = "//192.168.1.10/evs/fantia-download"
+concurrency = 2
+interval = 0.5
+max_pages = 500
+include_thumb = false
+save_metadata = true
+```
+
+相対パスは `config.toml` と同じディレクトリ基準である。CLI 引数は設定より優先する。
+
+Windows パス注意: 二重引用符 `"..."` 内では `\f` `\n` などがエスケープになる。UNC は `//server/share/path` か、単引用符リテラル `'\\server\share\path'` を使うこと。
+
+`--config PATH` で別ファイルを指定できる。
 
 ## 使い方
 
-ファンクラブ一括:
+Fantia の URL をそのまま渡す（推奨）:
 
 ```bash
-uv run fantia-downloader fanclub 12345 --cookies-file cookies.txt
+uv run fantia-downloader https://fantia.jp/fanclubs/12345
+uv run fantia-downloader https://fantia.jp/posts/67890
+uv run fantia-downloader https://fantia.jp/fanclubs/12345/posts --dry-run
 ```
 
-取得計画のみ（ダウンロードしない）:
+複数 URL も可:
 
 ```bash
-uv run fantia-downloader fanclub 12345 --cookies-file cookies.txt --dry-run
+uv run fantia-downloader \
+  https://fantia.jp/fanclubs/12345 \
+  https://fantia.jp/posts/67890
+```
+
+デフォルト cookies があればパス省略可。明示する場合:
+
+```bash
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-file cookies.txt
+```
+
+環境変数:
+
+```bash
+export FANTIA_COOKIES_FILE=~/.config/fantia-downloader/cookies.txt
+uv run fantia-downloader https://fantia.jp/fanclubs/12345
+
+# またはセッション値（補助用）
+export FANTIA_SESSION_ID=YOUR_SESSION_ID
+uv run fantia-downloader https://fantia.jp/fanclubs/12345
 ```
 
 投稿数を制限:
 
 ```bash
-uv run fantia-downloader fanclub 12345 --cookies-file cookies.txt -l 10
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 -l 10
 ```
 
-単一投稿:
+互換（旧形式）:
 
 ```bash
-uv run fantia-downloader post 67890 --cookies-file cookies.txt
+uv run fantia-downloader fanclub 12345
+uv run fantia-downloader post 67890
 ```
 
 主なオプション:
 
 | オプション | 説明 |
 |---|---|
-| `--cookies-file` | 認証ファイル（必須推奨） |
-| `-o/--output` | 保存先（default: `downloads`） |
-| `--concurrency` | メディア同時ダウンロード数（default: 2） |
-| `--interval` | リクエスト間隔秒（default: 0.5） |
-| `--max-pages` | 一覧ページ上限（fanclub のみ, default: 500） |
+| `--config` | 設定ファイルのパス |
+| `--init-config` | サンプル設定を作成して終了 |
+| `--cookies-file` | 認証ファイル（`-` で標準入力）。省略時は上記優先順位で解決 |
+| `-o/--output` | 保存先（default: 設定または `downloads`） |
+| `--concurrency` | メディア同時ダウンロード数（default: 設定または 2） |
+| `--interval` | リクエスト間隔秒（default: 設定または 0.5） |
+| `--max-pages` | 一覧ページ上限（default: 設定または 500） |
 | `--dry-run` | 取得計画のみ表示 |
 | `--include-thumb` | 投稿サムネイルも保存する |
 | `--no-metadata` | `metadata.json` を書かない |
@@ -89,7 +168,7 @@ downloads/
 
 公開ドキュメント化されたファンクラブ一括取得 API は確認できておらず、既存ツールと同様に投稿一覧 HTML と Web 内部 API を組み合わせている。
 
-1. `--cookies-file` から `_session_id` を読む
+1. 上記の優先順位で `_session_id` を解決する
 2. トップページから CSRF を取得してセッションを確認する
 3. `/fanclubs/{id}/posts?page=N` の HTML から投稿 ID を収集する（最大ページ・重複集合で終了）
 4. `/api/v1/posts/{id}` から `post_contents` を取得する（CSRF は再利用。403 時のみ再取得して 1 回再試行）
