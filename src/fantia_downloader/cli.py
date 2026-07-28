@@ -18,8 +18,27 @@ from fantia_downloader.config import (
 )
 from fantia_downloader.crawler import DEFAULT_MAX_PAGES, iter_fanclub_post_ids
 from fantia_downloader.downloader import PostDownloader
-from fantia_downloader.errors import AuthenticationError, StructureError
+from fantia_downloader.errors import (
+    AuthenticationError,
+    CsrfError,
+    FantiaError,
+    StructureError,
+)
 from fantia_downloader.urls import DownloadTarget, TargetKind, parse_cli_targets
+
+
+def positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("1以上を指定すること")
+    return parsed
+
+
+def nonnegative_float(value: str) -> float:
+    parsed = float(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("0以上を指定すること")
+    return parsed
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -74,7 +93,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="BROWSER[:PROFILE]",
         help=(
             "ログイン済みブラウザから fantia.jp の _session_id を取得する"
-            f"（例: chrome, firefox, chrome:Profile 1）。対応: {browsers}"
+            f"（例: chrome, firefox, chrome:Profile 1）。対応: {browsers}。"
+            " 要: uv sync --extra browser"
         ),
     )
     parser.add_argument(
@@ -91,13 +111,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--concurrency",
-        type=int,
+        type=positive_int,
         default=None,
         help="メディア同時ダウンロード数 (default: 設定ファイルまたは 2)",
     )
     parser.add_argument(
         "--interval",
-        type=float,
+        type=nonnegative_float,
         default=None,
         help="リクエスト間隔秒 (default: 設定ファイルまたは 0.5)",
     )
@@ -120,13 +140,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-l",
         "--limit",
-        type=int,
+        type=positive_int,
         default=None,
         help="ファンクラブ処理時の投稿数上限",
     )
     parser.add_argument(
         "--max-pages",
-        type=int,
+        type=positive_int,
         default=None,
         help=(
             "ファンクラブ一覧ページの上限 "
@@ -165,8 +185,10 @@ def _run_target(
         max_pages=max_pages,
     ):
         try:
-            downloader.process_post(post_id)
+            downloader.process_post(post_id, expected_fanclub_id=target.id)
         except AuthenticationError:
+            raise
+        except StructureError:
             raise
         except Exception:
             logging.exception("投稿 %s の処理に失敗した", post_id)
@@ -236,17 +258,26 @@ def main(argv: list[str] | None = None) -> int:
         config.save_metadata if config.save_metadata is not None else True
     )
 
-    session_id, source = resolve_session_id(
-        cookies_file=args.cookies_file,
-        cookies_from_browser=args.cookies_from_browser,
-        cookie=args.cookie,
-        config_cookies_file=config.cookies_file,
-    )
+    try:
+        session_id, source = resolve_session_id(
+            cookies_file=args.cookies_file,
+            cookies_from_browser=args.cookies_from_browser,
+            cookie=args.cookie,
+            config_cookies_file=config.cookies_file,
+        )
+    except (AuthenticationError, OSError, ValueError) as exc:
+        logging.error("%s", exc)
+        return 2
+
     logging.info("認証情報のソース: %s", source)
     logging.info("保存先: %s", output_dir)
 
-    if not args.dry_run:
-        output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if not args.dry_run:
+            output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logging.error("出力ディレクトリを作成できなかった: %s", exc)
+        return 1
 
     try:
         with FantiaClient(session_id, request_interval=interval) as client:
@@ -296,12 +327,24 @@ def main(argv: list[str] | None = None) -> int:
                     stats.unknown_visibility,
                 )
             return 1 if (stats.failed or stats.failed_permanent) else 0
+    except KeyboardInterrupt:
+        logging.error("中断された")
+        return 130
     except AuthenticationError as exc:
         logging.error("認証エラーのため停止する: %s", exc)
+        return 2
+    except CsrfError as exc:
+        logging.error("CSRF エラーのため停止する: %s", exc)
         return 2
     except StructureError as exc:
         logging.error("構造エラーのため停止する: %s", exc)
         return 3
+    except FantiaError as exc:
+        logging.error("処理を停止する: %s", exc)
+        return 1
+    except (OSError, ValueError) as exc:
+        logging.error("処理を停止する: %s", exc)
+        return 1
 
 
 if __name__ == "__main__":

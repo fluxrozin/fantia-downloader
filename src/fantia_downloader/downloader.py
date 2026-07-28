@@ -4,23 +4,27 @@ from __future__ import annotations
 
 import json
 import logging
-import time
+import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import Lock
-
-import httpx
 
 from fantia_downloader.client import FantiaClient
 from fantia_downloader.errors import (
     AuthenticationError,
     PermanentDownloadError,
     RetryableDownloadError,
+    StructureError,
 )
 from fantia_downloader.extractor import extract_post_info
 from fantia_downloader.models import MediaFile, PostInfo
-from fantia_downloader.util import extension_from_url, sanitize_filename
+from fantia_downloader.util import (
+    extension_from_url,
+    redact_url,
+    sanitize_filename,
+    sanitize_media_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,24 +80,25 @@ class PostDownloader:
         include_thumb: bool = False,
         save_metadata: bool = True,
         dry_run: bool = False,
-        max_retries: int = 3,
     ) -> None:
         if concurrency < 1:
             raise ValueError("concurrency は 1 以上である")
-        if max_retries < 1:
-            raise ValueError("max_retries は 1 以上である")
         self._client = client
         self._output_dir = output_dir
         self._concurrency = concurrency
         self._include_thumb = include_thumb
         self._save_metadata = save_metadata
         self._dry_run = dry_run
-        self._max_retries = max_retries
         self._lock = Lock()
         self.stats = DownloadStats()
         self.plan = DownloadPlan()
 
-    def process_post(self, post_id: str) -> PostInfo | None:
+    def process_post(
+        self,
+        post_id: str,
+        *,
+        expected_fanclub_id: str | None = None,
+    ) -> PostInfo | None:
         """1投稿を解析し、dry-run でなければ保存する。"""
         try:
             post = self._client.fetch_post(post_id)
@@ -111,6 +116,15 @@ class PostDownloader:
             return None
 
         info = extract_post_info(post, include_thumb=self._include_thumb)
+        if (
+            expected_fanclub_id is not None
+            and info.fanclub_id
+            and info.fanclub_id != expected_fanclub_id
+        ):
+            raise StructureError(
+                f"投稿 {post_id} の fanclub_id={info.fanclub_id} が"
+                f" 指定ファンクラブ {expected_fanclub_id} と一致しない"
+            )
         self.stats.posts += 1
         self.plan.posts += 1
         self.stats.skipped_locked += info.locked_count
@@ -173,8 +187,15 @@ class PostDownloader:
         post_dir: Path,
     ) -> list[tuple[tuple[MediaFile, Path], bool]]:
         planned: list[tuple[tuple[MediaFile, Path], bool]] = []
+        seen: dict[Path, MediaFile] = {}
         for media in info.media:
             dest = post_dir / self._media_filename(media)
+            if dest in seen:
+                raise StructureError(
+                    f"出力パス衝突: {dest} "
+                    f"({seen[dest].file_id}, {media.file_id})"
+                )
+            seen[dest] = media
             exists = dest.exists() and dest.stat().st_size > 0
             if exists:
                 self.stats.skipped_existing += 1
@@ -195,6 +216,11 @@ class PostDownloader:
         info: PostInfo,
         raw_post: dict,
     ) -> None:
+        media_payload = []
+        for m in info.media:
+            item = asdict(m)
+            item["url"] = redact_url(m.url)
+            media_payload.append(item)
         payload = {
             "post_id": info.post_id,
             "title": info.title,
@@ -209,14 +235,17 @@ class PostDownloader:
                 }
                 for s in info.skipped_contents
             ],
-            "media": [asdict(m) for m in info.media],
+            "media": media_payload,
             "raw_keys": sorted(raw_post.keys()),
         }
         path = post_dir / "metadata.json"
-        path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        tmp = path.with_suffix(".json.part")
+        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp.replace(path)
 
     def _download_media(
         self,
@@ -240,6 +269,10 @@ class PostDownloader:
                     with self._lock:
                         self.stats.downloaded += 1
                     logger.info("保存した: %s", dest)
+                except AuthenticationError:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
                 except PermanentDownloadError as exc:
                     with self._lock:
                         self.stats.failed_permanent += 1
@@ -265,61 +298,18 @@ class PostDownloader:
                         "ダウンロード失敗: post=%s file=%s url=%s",
                         info.post_id,
                         media.file_id,
-                        media.url,
+                        redact_url(media.url),
                     )
 
     def _download_one(self, media: MediaFile, dest: Path) -> None:
-        """1ファイルを保存する。一時失敗は指数バックオフで再試行する。"""
-        last_error: Exception | None = None
+        """1ファイルを保存する。HTTP 再試行は FantiaClient に集約する。"""
         tmp = dest.with_suffix(dest.suffix + ".part")
-
-        for attempt in range(1, self._max_retries + 1):
-            try:
-                headers = self._client.download_to_file(media.url, tmp)
-                content_type = (headers.get("content-type") or "").lower()
-                if content_type and not any(
-                    token in content_type
-                    for token in (
-                        "image/",
-                        "video/",
-                        "audio/",
-                        "octet-stream",
-                        "binary",
-                        "application/",
-                    )
-                ):
-                    logger.warning(
-                        "想定外の Content-Type=%s: %s",
-                        content_type,
-                        dest.name,
-                    )
-                tmp.replace(dest)
-                return
-            except (PermanentDownloadError, AuthenticationError):
-                self._cleanup_part(tmp)
-                raise
-            except (RetryableDownloadError, httpx.TransportError, OSError, TimeoutError) as exc:
-                last_error = (
-                    exc
-                    if isinstance(exc, RetryableDownloadError)
-                    else RetryableDownloadError(str(exc))
-                )
-                self._cleanup_part(tmp)
-                if attempt >= self._max_retries:
-                    break
-                wait = min(2 ** (attempt - 1), 30)
-                logger.warning(
-                    "ダウンロードを再試行する %s/%s: %s (%s)。%.1f 秒待機",
-                    attempt,
-                    self._max_retries,
-                    dest.name,
-                    exc,
-                    wait,
-                )
-                time.sleep(wait)
-
-        assert last_error is not None
-        raise last_error
+        try:
+            self._client.download_to_file(media.url, tmp)
+            tmp.replace(dest)
+        except Exception:
+            self._cleanup_part(tmp)
+            raise
 
     @staticmethod
     def _cleanup_part(tmp: Path) -> None:
@@ -341,9 +331,22 @@ class PostDownloader:
             else:
                 name_part = sanitize_filename(hint.name)
 
-        parts = [media.content_id]
-        if media.file_id and media.file_id != media.content_id:
-            parts.append(media.file_id)
+        content_id = sanitize_media_id(
+            media.content_id or "unknown",
+            field_name="content_id",
+        )
+        file_id = (
+            sanitize_media_id(media.file_id, field_name="file_id")
+            if media.file_id
+            else ""
+        )
+
+        parts = [content_id]
+        if file_id and file_id != content_id:
+            parts.append(file_id)
         if name_part:
             parts.append(name_part)
-        return "_".join(p for p in parts if p) + ext
+        filename = "_".join(p for p in parts if p) + ext
+        if Path(filename).name != filename:
+            raise StructureError(f"不正なファイル名になった: {filename!r}")
+        return filename

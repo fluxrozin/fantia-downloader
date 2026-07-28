@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Iterator
+from html.parser import HTMLParser
 
 from fantia_downloader.client import FantiaClient
 from fantia_downloader.errors import StructureError
@@ -13,13 +14,12 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_PAGES = 500
 
-_POST_HREF_RE = re.compile(r'class="link-block"[^>]*href="/posts/(\d+)"')
-_POST_HREF_RE_ALT = re.compile(r'href="/posts/(\d+)"[^>]*class="link-block"')
-# 一覧ページらしさの簡易判定（構造変化検出用）
+# 一覧ページらしさの判定（ログイン／エラーページ誤認を減らす）
 _FANCLUB_MARKERS = (
-    "fanclub",
-    "post",
+    'class="post"',
+    "class='post'",
     "link-block",
+    "/fanclubs/",
 )
 
 
@@ -33,6 +33,8 @@ def iter_fanclub_post_ids(
     """ファンクラブの投稿 ID を新しい順に yield する。"""
     if max_pages < 1:
         raise ValueError("max_pages は 1 以上である")
+    if limit is not None and limit < 1:
+        raise ValueError("limit は 1 以上である")
 
     seen: set[str] = set()
     previous_page_ids: tuple[str, ...] | None = None
@@ -49,7 +51,6 @@ def iter_fanclub_post_ids(
 
         if not ids:
             if page == 1:
-                # 1 ページ目が空でも、マーカーがあれば投稿ゼロとして正常終了
                 logger.info("投稿一覧が空である (fanclub=%s)", fanclub_id)
             else:
                 logger.info("投稿一覧が空になったため終了する (page=%s)", page)
@@ -96,13 +97,48 @@ def _assert_list_page_structure(html: str, fanclub_id: str, page: int) -> None:
 
 
 def _extract_post_ids(html: str) -> list[str]:
-    ids = _POST_HREF_RE.findall(html)
-    if not ids:
-        ids = _POST_HREF_RE_ALT.findall(html)
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for post_id in ids:
-        if post_id not in seen:
-            seen.add(post_id)
-            ordered.append(post_id)
-    return ordered
+    """投稿カード内の link-block に限定して投稿 ID を抽出する。"""
+    parser = _PostListParser()
+    try:
+        parser.feed(html)
+    except Exception:  # noqa: BLE001 - 壊れた HTML でも取得済み ID を返す
+        pass
+    return parser.post_ids
+
+
+class _PostListParser(HTMLParser):
+    """div.post 配下の a.link-block[href^=/posts/] のみ収集する。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.post_ids: list[str] = []
+        self._seen: set[str] = set()
+        self._post_depth = 0
+        self._div_opened_post: list[bool] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        mapping = {k.lower(): (v or "") for k, v in attrs if k}
+        classes = set(mapping.get("class", "").split())
+        if tag.lower() == "div":
+            opened = "post" in classes
+            if opened:
+                self._post_depth += 1
+            self._div_opened_post.append(opened)
+        if self._post_depth <= 0:
+            return
+        if tag.lower() != "a" or "link-block" not in classes:
+            return
+        href = mapping.get("href", "")
+        match = re.match(r"^/posts/(\d+)(?:[?#]|$)", href)
+        if not match:
+            return
+        post_id = match.group(1)
+        if post_id not in self._seen:
+            self._seen.add(post_id)
+            self.post_ids.append(post_id)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() != "div" or not self._div_opened_post:
+            return
+        if self._div_opened_post.pop():
+            self._post_depth = max(0, self._post_depth - 1)

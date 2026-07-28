@@ -21,9 +21,12 @@ ROOT = "https://fantia.jp"
 
 
 def classify_visibility(status: str) -> VisibilityKind:
-    """visible_status を visible / locked / unknown に分類する。"""
+    """visible_status を visible / locked / unknown に分類する。
+
+    空文字・欠落は権限確認不能のため UNKNOWN とする。
+    """
     normalized = status.strip().lower()
-    if not normalized or normalized == "visible":
+    if normalized == "visible":
         return VisibilityKind.VISIBLE
     if normalized in KNOWN_LOCKED_STATUSES:
         return VisibilityKind.LOCKED
@@ -46,6 +49,11 @@ def extract_post_info(post: dict[str, Any], *, include_thumb: bool = False) -> P
         thumb = _thumb_content(post)
         if thumb is not None:
             contents.insert(0, thumb)
+
+    # 投稿リード本文（トップレベル）のリッチテキスト画像
+    lead_blog = _lead_blog_content(post)
+    if lead_blog is not None:
+        contents.append(lead_blog)
 
     for content in contents:
         if not isinstance(content, dict):
@@ -98,6 +106,20 @@ def _thumb_content(post: dict[str, Any]) -> dict[str, Any] | None:
         "download_uri": url,
         "visible_status": "visible",
     }
+
+
+def _lead_blog_content(post: dict[str, Any]) -> dict[str, Any] | None:
+    """投稿本体の blog_comment を blog content として扱う。"""
+    raw = post.get("blog_comment")
+    if isinstance(raw, str) and raw.strip():
+        return {
+            "id": "post-body",
+            "title": "post-body",
+            "category": "blog",
+            "comment": raw,
+            "visible_status": "visible",
+        }
+    return None
 
 
 def _extract_content_media(

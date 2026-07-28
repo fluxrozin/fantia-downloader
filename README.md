@@ -14,6 +14,8 @@ Fantia のファンクラブ投稿画像を一括ダウンロードする Python
 
 ```bash
 uv sync
+# ブラウザから Cookie を読む場合
+uv sync --extra browser
 ```
 
 ## 認証情報の渡し方
@@ -31,11 +33,11 @@ uv sync
 
 ### ブラウザから取得（推奨）
 
-ログイン済みのブラウザから直接 `_session_id` を読む。
+ログイン済みのブラウザから直接 `_session_id` を読む（`uv sync --extra browser` が必要）。
 
 ```bash
-uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser chrome
 uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser firefox
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser chrome
 uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser "chrome:Profile 1"
 ```
 
@@ -44,9 +46,9 @@ uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser
 注意:
 
 - 対象ブラウザで [Fantia](https://fantia.jp) にログイン済みであること
-- Windows の Chrome / Edge 系は App-Bound 暗号化のため、初回は CDP フォールバック（プロファイル一時コピー）を使う。**対象ブラウザを完全終了**してから実行すること（起動中は Cookie DB をコピーできない）
+- Windows の Chrome / Edge 系は App-Bound 暗号化のため Cookie を直接読めないことが多い。**firefox** または `cookies.txt` を使うこと
 - Firefox は比較的取りやすく、ブラウザ起動中でも取得できることが多い
-- プロファイル指定（`BROWSER:PROFILE`）は Chromium 系のみ対応である
+- プロファイル指定（`BROWSER:PROFILE`）は Chromium 系のみ対応である（`/` や `..` は拒否する）
 
 失敗する場合は、次の「ファイルの用意」で cookies.txt を渡すこと。
 
@@ -194,14 +196,15 @@ downloads/
 公開ドキュメント化されたファンクラブ一括取得 API は確認できておらず、既存ツールと同様に投稿一覧 HTML と Web 内部 API を組み合わせている。
 
 1. 上記の優先順位で `_session_id` を解決する
-2. トップページから CSRF を取得してセッションを確認する
-3. `/fanclubs/{id}/posts?page=N` の HTML から投稿 ID を収集する（最大ページ・重複集合で終了）
+2. トップページから CSRF を取得し、`/api/v1/me` でログインを確認する
+3. `/fanclubs/{id}/posts?page=N` の HTML から投稿カード内の投稿 ID を収集する（最大ページ・重複集合で終了）
 4. `/api/v1/posts/{id}` から `post_contents` を取得する（CSRF は再利用。403 時のみ再取得して 1 回再試行）
 5. 写真ギャラリー・ブログ内画像・ファイル添付（動画含む）を保存する
-6. `visible_status` は `visible` / 既知の権限不足 / 未知 に分けて記録する
+6. `visible_status` は `visible` / 既知の権限不足 / 未知（欠落含む）に分けて記録する
 
 ## 注意
 
+- **非公式の自動化ツールである。** Fantia の利用規約で許可されていない可能性がある。アカウント制限・BAN などのリスクを理解したうえで、自己責任で使うこと
 - 非公開の Web 内部 API を利用している。仕様変更で動作しなくなる可能性がある
 - 利用規約・著作権を守ること。再配布は行わないこと
 - サーバー負荷を避けるため、間隔と同時接続数を極端に上げないこと

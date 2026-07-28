@@ -8,7 +8,12 @@ import sys
 from pathlib import Path
 
 from fantia_downloader.browser_cookies import load_session_id_from_browser
-from fantia_downloader.util import load_session_id_from_file, parse_session_id
+from fantia_downloader.errors import AuthenticationError
+from fantia_downloader.util import (
+    load_session_id_from_file,
+    load_session_id_from_netscape_text,
+    parse_session_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,25 +47,35 @@ def load_session_id_from_stdin() -> str:
     text = sys.stdin.read()
     if not text.strip():
         raise ValueError("標準入力が空である")
-    # 一時的にファイル相当のパースを行うため、プレーン値／Cookie ヘッダを試す
+
+    # Netscape 形式を先に試す（ヘッダ行をセッション値と誤認しない）
     try:
-        return parse_session_id(text.strip().splitlines()[0])
+        return load_session_id_from_netscape_text(text, label="stdin")
     except ValueError:
         pass
 
-    # Netscape 風の複数行も許容する
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
+    non_comment_lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+    for line in non_comment_lines:
+        if line.startswith("_session_id="):
+            return parse_session_id(line)
         parts = line.split("\t")
         if len(parts) >= 7 and parts[5] == "_session_id" and "fantia.jp" in parts[0]:
             if parts[6]:
                 return parts[6]
-        if line.startswith("_session_id="):
-            return parse_session_id(line)
+
+    # 非コメント行が1行だけで Cookie ヘッダ／プレーン値なら採用する
+    if len(non_comment_lines) == 1:
+        return parse_session_id(non_comment_lines[0])
+
+    for line in non_comment_lines:
         if "=" not in line and "\t" not in line:
             return parse_session_id(line)
+
     raise ValueError("標準入力から _session_id を抽出できなかった")
 
 
@@ -86,7 +101,7 @@ def resolve_session_id(
         try:
             session_id = load_session_id_from_browser(cookies_from_browser)
         except (ValueError, RuntimeError) as exc:
-            raise SystemExit(str(exc)) from exc
+            raise AuthenticationError(str(exc)) from exc
         return session_id, f"--cookies-from-browser ({cookies_from_browser})"
 
     if cookies_file is not None:
@@ -127,7 +142,7 @@ def resolve_session_id(
         session_id = parse_session_id(cookie)
         return session_id, "-c/--cookie (deprecated)"
 
-    raise SystemExit(
+    raise AuthenticationError(
         "認証情報が必要である。次のいずれかを用意すること:\n"
         f"  --cookies-from-browser BROWSER[:PROFILE]\n"
         f"  --cookies-file PATH\n"
