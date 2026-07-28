@@ -1,0 +1,200 @@
+"""投稿詳細から画像 URL を抽出する。"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+from urllib.parse import urljoin
+
+from fantia_downloader.models import (
+    KNOWN_LOCKED_STATUSES,
+    MediaFile,
+    PostInfo,
+    SkippedContent,
+    VisibilityKind,
+)
+
+logger = logging.getLogger(__name__)
+
+ROOT = "https://fantia.jp"
+
+
+def classify_visibility(status: str) -> VisibilityKind:
+    """visible_status を visible / locked / unknown に分類する。"""
+    normalized = status.strip().lower()
+    if not normalized or normalized == "visible":
+        return VisibilityKind.VISIBLE
+    if normalized in KNOWN_LOCKED_STATUSES:
+        return VisibilityKind.LOCKED
+    return VisibilityKind.UNKNOWN
+
+
+def extract_post_info(post: dict[str, Any], *, include_thumb: bool = False) -> PostInfo:
+    """API 応答の post オブジェクトから PostInfo を構築する。"""
+    fanclub = post.get("fanclub") or {}
+    info = PostInfo(
+        post_id=str(post["id"]),
+        title=str(post.get("title") or ""),
+        posted_at=str(post.get("posted_at") or ""),
+        fanclub_id=str(fanclub.get("id") or ""),
+        fanclub_name=str(fanclub.get("name") or ""),
+    )
+
+    contents = list(post.get("post_contents") or [])
+    if include_thumb:
+        thumb = _thumb_content(post)
+        if thumb is not None:
+            contents.insert(0, thumb)
+
+    for content in contents:
+        if not isinstance(content, dict):
+            continue
+        content_id = str(content.get("id") or "")
+        category = str(content.get("category") or "")
+        status = str(content.get("visible_status") or "")
+        kind = classify_visibility(status)
+
+        if kind != VisibilityKind.VISIBLE:
+            skipped = SkippedContent(
+                content_id=content_id,
+                status=status or "(empty)",
+                kind=kind,
+            )
+            info.skipped_contents.append(skipped)
+            if kind == VisibilityKind.LOCKED:
+                logger.info(
+                    "投稿 %s の content %s は権限不足の可能性 (visible_status=%s)",
+                    info.post_id,
+                    content_id,
+                    status,
+                )
+            else:
+                logger.warning(
+                    "投稿 %s の content %s は未知の visible_status=%s "
+                    "（仕様変更の可能性）",
+                    info.post_id,
+                    content_id,
+                    status,
+                )
+            continue
+
+        info.media.extend(_extract_content_media(content, content_id, category))
+
+    return info
+
+
+def _thumb_content(post: dict[str, Any]) -> dict[str, Any] | None:
+    thumb = post.get("thumb")
+    if not isinstance(thumb, dict):
+        return None
+    url = thumb.get("original")
+    if not url:
+        return None
+    return {
+        "id": "thumb",
+        "title": "thumb",
+        "category": "thumb",
+        "download_uri": url,
+        "visible_status": "visible",
+    }
+
+
+def _extract_content_media(
+    content: dict[str, Any],
+    content_id: str,
+    category: str,
+) -> list[MediaFile]:
+    files: list[MediaFile] = []
+    filename_hint = str(content.get("filename") or "")
+
+    photos = content.get("post_content_photos")
+    if isinstance(photos, list):
+        for photo in photos:
+            if not isinstance(photo, dict):
+                continue
+            url_obj = photo.get("url") or {}
+            if not isinstance(url_obj, dict):
+                continue
+            url = url_obj.get("original")
+            if not url:
+                continue
+            files.append(
+                MediaFile(
+                    file_id=str(photo.get("id") or len(files)),
+                    url=_absolute_url(str(url)),
+                    content_id=content_id,
+                    content_category=category or "photo_gallery",
+                    filename_hint=filename_hint,
+                )
+            )
+
+    download_uri = content.get("download_uri")
+    if isinstance(download_uri, str) and download_uri:
+        abs_url = _absolute_url(download_uri)
+        # photo_gallery の download_uri は ZIP のことが多いため画像としては扱わない
+        if category == "thumb" or (
+            category != "photo_gallery" and _looks_like_image(abs_url, filename_hint)
+        ):
+            files.append(
+                MediaFile(
+                    file_id=content_id or "download",
+                    url=abs_url,
+                    content_id=content_id,
+                    content_category=category or "file",
+                    filename_hint=filename_hint,
+                )
+            )
+
+    if category == "blog":
+        files.extend(_extract_blog_images(content, content_id))
+
+    return files
+
+
+def _extract_blog_images(content: dict[str, Any], content_id: str) -> list[MediaFile]:
+    comment = content.get("comment")
+    if not isinstance(comment, str) or not comment.strip():
+        return []
+
+    try:
+        payload = json.loads(comment)
+    except json.JSONDecodeError:
+        logger.debug("blog content %s の comment を JSON として読めなかった", content_id)
+        return []
+
+    files: list[MediaFile] = []
+    for op in payload.get("ops") or []:
+        if not isinstance(op, dict):
+            continue
+        insert = op.get("insert")
+        if not isinstance(insert, dict):
+            continue
+        image = insert.get("fantiaImage")
+        if not isinstance(image, dict):
+            continue
+        original = image.get("original_url")
+        if not original:
+            continue
+        files.append(
+            MediaFile(
+                file_id=str(image.get("id") or len(files)),
+                url=_absolute_url(str(original)),
+                content_id=content_id,
+                content_category="blog",
+            )
+        )
+    return files
+
+
+def _absolute_url(url: str) -> str:
+    if url.startswith("http://") or url.startswith("https://"):
+        return url
+    return urljoin(ROOT, url)
+
+
+def _looks_like_image(url: str, filename_hint: str) -> bool:
+    name = (filename_hint or url).lower()
+    return any(
+        name.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
+    )

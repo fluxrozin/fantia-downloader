@@ -8,3 +8,8 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Downloads and local secrets
+downloads/
+cookies.txt
+.env
