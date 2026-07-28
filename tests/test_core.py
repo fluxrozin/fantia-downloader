@@ -149,6 +149,58 @@ def test_extract_post_info_photos_and_blog() -> None:
     assert info.skipped_contents[1].kind == VisibilityKind.UNKNOWN
 
 
+def test_extract_post_info_video_file() -> None:
+    post = {
+        "id": 2,
+        "title": "movie",
+        "posted_at": "Mon, 01 Jan 2024 00:00:00 +0900",
+        "fanclub": {"id": 10, "name": "club"},
+        "post_contents": [
+            {
+                "id": 500,
+                "category": "file",
+                "visible_status": "visible",
+                "filename": "clip.mp4",
+                "download_uri": "/posts/2/download/500",
+            },
+            {
+                "id": 501,
+                "category": "photo_gallery",
+                "visible_status": "visible",
+                "download_uri": "/posts/2/download/501",
+                "post_content_photos": [],
+            },
+        ],
+    }
+    info = extract_post_info(post)
+    assert len(info.media) == 1
+    assert info.media[0].content_id == "500"
+    assert info.media[0].url.endswith("/posts/2/download/500")
+    assert info.media[0].filename_hint == "clip.mp4"
+
+
+def test_media_filename_avoids_duplicate_ids() -> None:
+    from fantia_downloader.downloader import PostDownloader
+    from fantia_downloader.models import MediaFile
+
+    file_media = MediaFile(
+        file_id="500",
+        url="https://example.com/x",
+        content_id="500",
+        content_category="file",
+        filename_hint="LongVideo_0.mov",
+    )
+    assert PostDownloader._media_filename(file_media) == "500_LongVideo_0.mov"
+
+    photo = MediaFile(
+        file_id="99",
+        url="https://example.com/a.jpg",
+        content_id="100",
+        content_category="photo_gallery",
+    )
+    assert PostDownloader._media_filename(photo) == "100_99.jpg"
+
+
 def test_cli_help() -> None:
     from fantia_downloader.cli import build_parser
 

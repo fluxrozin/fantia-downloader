@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
+from pathlib import Path
 from threading import Lock
 from typing import Any
 
@@ -44,12 +46,14 @@ class FantiaClient:
         user_agent: str = DEFAULT_USER_AGENT,
         request_interval: float = 0.5,
         timeout: float = 60.0,
+        download_timeout: float = 600.0,
         max_retries: int = 3,
     ) -> None:
         self._request_interval = request_interval
         self._last_request_at = 0.0
         self._csrf_token: str | None = None
         self._max_retries = max_retries
+        self._download_timeout = download_timeout
         self._lock = Lock()
         self._client = httpx.Client(
             base_url=ROOT,
@@ -115,21 +119,103 @@ class FantiaClient:
             raise ValueError(f"投稿 {post_id} の応答に post が無い")
         return post
 
-    def download_bytes(self, url: str) -> tuple[bytes, dict[str, str]]:
-        """メディアを取得し、(本文, 応答ヘッダの一部) を返す。"""
-        response = self._request(
-            "GET",
-            url,
-            headers={
-                "Accept": "*/*",
-                "Referer": f"{ROOT}/",
-            },
-        )
-        headers = {
-            "content-type": response.headers.get("content-type", ""),
-            "content-length": response.headers.get("content-length", ""),
-        }
-        return response.content, headers
+    def download_to_file(self, url: str, dest: Path) -> dict[str, str]:
+        """メディアをストリーミングで dest に保存する。
+
+        応答ボディはメモリに載せない。リクエスト開始間隔だけロックで制御する。
+        """
+        last_error: Exception | None = None
+        for attempt in range(1, self._max_retries + 1):
+            wait_before_retry: float | None = None
+            self._begin_request()
+            try:
+                with self._client.stream(
+                    "GET",
+                    url,
+                    headers={
+                        "Accept": "*/*",
+                        "Referer": f"{ROOT}/",
+                    },
+                    timeout=self._download_timeout,
+                    follow_redirects=True,
+                ) as response:
+                    status = response.status_code
+                    if status == 401:
+                        raise AuthenticationError(f"認証失敗 (401): {url}")
+                    if status == 403:
+                        raise AuthenticationError(f"アクセス拒否 (403): {url}")
+                    if status == 404:
+                        raise PermanentDownloadError(
+                            f"リソースが見つからない (404): {url}"
+                        )
+                    if status == 429 or status >= 500:
+                        retry_after = _parse_retry_after(response)
+                        wait_before_retry = (
+                            retry_after
+                            if retry_after is not None
+                            else min(2 ** (attempt - 1), 30)
+                        )
+                        # エラーボディを消費して接続を返す
+                        response.read()
+                        last_error = RetryableDownloadError(f"HTTP {status}: {url}")
+                        logger.warning(
+                            "一時エラー %s (attempt %s/%s)。%.1f 秒待機する",
+                            status,
+                            attempt,
+                            self._max_retries,
+                            wait_before_retry,
+                        )
+                    elif status >= 400:
+                        response.read()
+                        raise PermanentDownloadError(f"HTTP {status}: {url}")
+                    else:
+                        headers = {
+                            "content-type": response.headers.get("content-type", ""),
+                            "content-length": response.headers.get(
+                                "content-length", ""
+                            ),
+                        }
+                        written = 0
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        with dest.open("wb") as fh:
+                            for chunk in response.iter_bytes(chunk_size=256 * 1024):
+                                if chunk:
+                                    fh.write(chunk)
+                                    written += len(chunk)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+
+                        content_length = headers.get("content-length") or ""
+                        if content_length.isdigit():
+                            expected = int(content_length)
+                            if expected > 0 and written != expected:
+                                raise RetryableDownloadError(
+                                    f"サイズ不一致: expected={expected} actual={written}"
+                                )
+                        return headers
+            except (PermanentDownloadError, AuthenticationError):
+                raise
+            except (RetryableDownloadError, httpx.TransportError, OSError, TimeoutError) as exc:
+                last_error = (
+                    exc
+                    if isinstance(exc, RetryableDownloadError)
+                    else RetryableDownloadError(str(exc))
+                )
+                wait_before_retry = wait_before_retry or min(2 ** (attempt - 1), 30)
+
+            if wait_before_retry is not None and attempt < self._max_retries:
+                time.sleep(wait_before_retry)
+                continue
+            break
+
+        assert last_error is not None
+        raise last_error
+
+    def _begin_request(self) -> None:
+        """リクエスト開始前の間隔制御（本体の読み取りはロック外）。"""
+        with self._lock:
+            self._throttle()
+            self._mark_request()
 
     def _get_json_with_csrf_retry(self, path: str) -> dict[str, Any]:
         if not self._csrf_token:
@@ -175,8 +261,15 @@ class FantiaClient:
         *,
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> httpx.Response:
-        response = self._request_raw(method, url, params=params, headers=headers)
+        response = self._request_raw(
+            method,
+            url,
+            params=params,
+            headers=headers,
+            timeout=timeout,
+        )
         self._raise_for_status(response, url)
         return response
 
@@ -188,8 +281,10 @@ class FantiaClient:
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         treat_403_as_soft: bool = False,
+        timeout: float | None = None,
     ) -> httpx.Response:
         last_error: Exception | None = None
+        request_timeout = timeout
 
         for attempt in range(1, self._max_retries + 1):
             wait_before_retry: float | None = None
@@ -201,6 +296,7 @@ class FantiaClient:
                         url,
                         params=params,
                         headers=headers,
+                        timeout=request_timeout,
                     )
                 except httpx.TransportError as exc:
                     last_error = RetryableDownloadError(str(exc))

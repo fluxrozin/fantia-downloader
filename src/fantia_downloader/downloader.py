@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import Lock
+
+import httpx
 
 from fantia_downloader.client import FantiaClient
 from fantia_downloader.errors import (
@@ -51,7 +53,7 @@ class DownloadPlan:
     def log_summary(self) -> None:
         logger.info(
             "取得計画: posts=%s media_total=%s media_new=%s media_existing=%s "
-            "locked=%s unknown_visibility=%s post_failures=%s",
+            "権限不足スキップ=%s unknown_visibility=%s post_failures=%s",
             self.posts,
             self.media_total,
             self.media_new,
@@ -74,15 +76,19 @@ class PostDownloader:
         include_thumb: bool = False,
         save_metadata: bool = True,
         dry_run: bool = False,
+        max_retries: int = 3,
     ) -> None:
         if concurrency < 1:
             raise ValueError("concurrency は 1 以上である")
+        if max_retries < 1:
+            raise ValueError("max_retries は 1 以上である")
         self._client = client
         self._output_dir = output_dir
         self._concurrency = concurrency
         self._include_thumb = include_thumb
         self._save_metadata = save_metadata
         self._dry_run = dry_run
+        self._max_retries = max_retries
         self._lock = Lock()
         self.stats = DownloadStats()
         self.plan = DownloadPlan()
@@ -146,7 +152,16 @@ class PostDownloader:
             self._write_metadata(post_dir, info, post)
 
         if not info.media:
-            logger.info("投稿 %s にダウンロード可能な画像が無い", post_id)
+            logger.info("投稿 %s にダウンロード可能なメディアが無い", post_id)
+            return info
+
+        new_count = sum(1 for _, exists in planned_paths if not exists)
+        if new_count == 0:
+            logger.info(
+                "投稿 %s は取得対象 %s 件すべて既存のためスキップする",
+                post_id,
+                len(info.media),
+            )
             return info
 
         self._download_media(info, planned_paths)
@@ -234,6 +249,15 @@ class PostDownloader:
                         media.file_id,
                         exc,
                     )
+                except RetryableDownloadError as exc:
+                    with self._lock:
+                        self.stats.failed += 1
+                    logger.error(
+                        "再試行後も失敗: post=%s file=%s (%s)",
+                        info.post_id,
+                        media.file_id,
+                        exc,
+                    )
                 except Exception:
                     with self._lock:
                         self.stats.failed += 1
@@ -245,43 +269,81 @@ class PostDownloader:
                     )
 
     def _download_one(self, media: MediaFile, dest: Path) -> None:
-        data, headers = self._client.download_bytes(media.url)
-        content_length = headers.get("content-length") or ""
-        if content_length.isdigit():
-            expected = int(content_length)
-            if expected > 0 and len(data) != expected:
-                raise RetryableDownloadError(
-                    f"サイズ不一致: expected={expected} actual={len(data)}"
-                )
-
-        content_type = (headers.get("content-type") or "").lower()
-        if content_type and not any(
-            token in content_type
-            for token in ("image/", "octet-stream", "binary", "application/")
-        ):
-            logger.warning(
-                "想定外の Content-Type=%s: %s",
-                content_type,
-                dest.name,
-            )
-
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        """1ファイルを保存する。一時失敗は指数バックオフで再試行する。"""
+        last_error: Exception | None = None
         tmp = dest.with_suffix(dest.suffix + ".part")
-        with tmp.open("wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        tmp.replace(dest)
+
+        for attempt in range(1, self._max_retries + 1):
+            try:
+                headers = self._client.download_to_file(media.url, tmp)
+                content_type = (headers.get("content-type") or "").lower()
+                if content_type and not any(
+                    token in content_type
+                    for token in (
+                        "image/",
+                        "video/",
+                        "audio/",
+                        "octet-stream",
+                        "binary",
+                        "application/",
+                    )
+                ):
+                    logger.warning(
+                        "想定外の Content-Type=%s: %s",
+                        content_type,
+                        dest.name,
+                    )
+                tmp.replace(dest)
+                return
+            except (PermanentDownloadError, AuthenticationError):
+                self._cleanup_part(tmp)
+                raise
+            except (RetryableDownloadError, httpx.TransportError, OSError, TimeoutError) as exc:
+                last_error = (
+                    exc
+                    if isinstance(exc, RetryableDownloadError)
+                    else RetryableDownloadError(str(exc))
+                )
+                self._cleanup_part(tmp)
+                if attempt >= self._max_retries:
+                    break
+                wait = min(2 ** (attempt - 1), 30)
+                logger.warning(
+                    "ダウンロードを再試行する %s/%s: %s (%s)。%.1f 秒待機",
+                    attempt,
+                    self._max_retries,
+                    dest.name,
+                    exc,
+                    wait,
+                )
+                time.sleep(wait)
+
+        assert last_error is not None
+        raise last_error
+
+    @staticmethod
+    def _cleanup_part(tmp: Path) -> None:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            logger.debug("一時ファイルを削除できなかった: %s", tmp)
 
     @staticmethod
     def _media_filename(media: MediaFile) -> str:
         ext = extension_from_url(media.url)
+        name_part = ""
         if media.filename_hint:
             hint = Path(sanitize_filename(media.filename_hint))
             if hint.suffix:
-                name = sanitize_filename(hint.stem)
+                name_part = sanitize_filename(hint.stem)
                 ext = hint.suffix.lower()
             else:
-                name = sanitize_filename(hint.name)
-            return f"{media.content_id}_{media.file_id}_{name}{ext}"
-        return f"{media.content_id}_{media.file_id}{ext}"
+                name_part = sanitize_filename(hint.name)
+
+        parts = [media.content_id]
+        if media.file_id and media.file_id != media.content_id:
+            parts.append(media.file_id)
+        if name_part:
+            parts.append(name_part)
+        return "_".join(p for p in parts if p) + ext

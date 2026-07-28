@@ -170,6 +170,10 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)s %(message)s",
     )
+    # 署名付き CDN URL などが冗長に出ないようにする
+    if not args.verbose:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     if args.init_config:
         try:
@@ -252,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
             stats = downloader.stats
             logging.info(
                 "完了: posts=%s downloaded=%s skipped_existing=%s "
-                "skipped_locked=%s unknown_visibility=%s "
+                "権限不足スキップ=%s unknown_visibility=%s "
                 "failed=%s failed_permanent=%s dry_run=%s",
                 stats.posts,
                 stats.downloaded,
@@ -263,6 +267,11 @@ def main(argv: list[str] | None = None) -> int:
                 stats.failed_permanent,
                 args.dry_run,
             )
+            if stats.skipped_locked:
+                logging.info(
+                    "権限不足スキップ %s 件は visible_status が閲覧不可の content である",
+                    stats.skipped_locked,
+                )
             if stats.unknown_visibility:
                 logging.warning(
                     "未知の visible_status が %s 件ある。"

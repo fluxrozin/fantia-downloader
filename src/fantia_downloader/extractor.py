@@ -1,4 +1,4 @@
-"""投稿詳細から画像 URL を抽出する。"""
+"""投稿詳細から画像・動画 URL を抽出する。"""
 
 from __future__ import annotations
 
@@ -132,10 +132,7 @@ def _extract_content_media(
     download_uri = content.get("download_uri")
     if isinstance(download_uri, str) and download_uri:
         abs_url = _absolute_url(download_uri)
-        # photo_gallery の download_uri は ZIP のことが多いため画像としては扱わない
-        if category == "thumb" or (
-            category != "photo_gallery" and _looks_like_image(abs_url, filename_hint)
-        ):
+        if _should_take_download_uri(category, abs_url, filename_hint):
             files.append(
                 MediaFile(
                     file_id=content_id or "download",
@@ -193,8 +190,38 @@ def _absolute_url(url: str) -> str:
     return urljoin(ROOT, url)
 
 
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
+_VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".wmv", ".mpeg", ".mpg")
+
+
+def _should_take_download_uri(category: str, url: str, filename_hint: str) -> bool:
+    """download_uri を保存対象にするか判定する。
+
+    - thumb: 常に取る
+    - file: 画像・動画・その他添付を取る（拡張子不明の download パスも含む）
+    - photo_gallery: ZIP のことが多いため除外
+    - その他: 画像・動画らしいものだけ
+    """
+    if category == "thumb":
+        return True
+    if category == "photo_gallery":
+        return False
+    if category == "file":
+        return True
+    return _looks_like_image(url, filename_hint) or _looks_like_video(url, filename_hint)
+
+
 def _looks_like_image(url: str, filename_hint: str) -> bool:
-    name = (filename_hint or url).lower()
-    return any(
-        name.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
-    )
+    return _has_extension(url, filename_hint, _IMAGE_EXTS)
+
+
+def _looks_like_video(url: str, filename_hint: str) -> bool:
+    return _has_extension(url, filename_hint, _VIDEO_EXTS)
+
+
+def _has_extension(url: str, filename_hint: str, exts: tuple[str, ...]) -> bool:
+    candidates = [
+        filename_hint.lower(),
+        url.lower().split("?", 1)[0],
+    ]
+    return any(any(c.endswith(ext) for ext in exts) for c in candidates if c)
