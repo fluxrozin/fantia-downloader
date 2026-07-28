@@ -174,8 +174,10 @@ uv run fantia-downloader post 67890
 | `--concurrency`          | メディア同時ダウンロード数（default: 設定または 2）                          |
 | `--interval`             | リクエスト間隔秒（default: 設定または 0.5）                                  |
 | `--max-pages`            | 一覧ページ上限（default: 設定または 500）                                    |
-| `--dry-run`              | 取得計画のみ表示                                                             |
+| `--dry-run`              | 取得計画のみ表示（DB は読み取り専用）                                        |
 | `--verify`               | DB 上の完了ファイルの size/sha256 を検証（ダウンロードなし）                 |
+| `--database`             | SQLite 索引のパス（未指定時は `output/fantia-archive.sqlite`）               |
+| `--deep-check`           | 既存ファイルにも HEAD でリモートメタを確認する                               |
 | `--include-thumb`        | 投稿サムネイルも保存する                                                     |
 | `--no-metadata`          | `metadata.json` を書かない                                                   |
 | `-v/--verbose`           | デバッグログ                                                                 |
@@ -186,6 +188,7 @@ uv run fantia-downloader post 67890
 uv run fantia-downloader migrate -o downloads --dry-run
 uv run fantia-downloader migrate -o downloads
 uv run fantia-downloader migrate -o downloads --hash   # 移行時に sha256 も計算
+uv run fantia-downloader migrate -o downloads --database C:/local/archive.sqlite
 uv run fantia-downloader --verify -o downloads
 ```
 
@@ -200,9 +203,11 @@ downloads/
       {content_id}_{photo_id}.jpg
 ```
 
-差分判定は SQLite 索引（`fantia-archive.sqlite`）と実ファイルの存在・サイズで行う。タイトル変更でもパスは変わらない。手動でファイルを消した場合は再ダウンロードする。`.part` へ書いたあと atomic rename する。`metadata.json` の各 media には、ソース URL（クエリ除去）に加えて実際の保存名 `local_filename` と `relative_path` を記録する。
+差分判定は SQLite 索引と実ファイルの存在・サイズ・source_url（クエリ除去後）で行う。タイトル変更でもパスは変わらない。手動削除時は再ダウンロードする。`--verify` で SHA 不一致は `corrupt` になり次回再取得対象になる。SHA 未登録なら検証時に計算して保存する。
 
 旧レイアウト `{fanclub_id}_{name}/{post_id}_{title}/` がある場合は `migrate` で移行すること。
+
+NAS にメディアを置く場合は、設定で `database` をローカルに分離し、DB を NAS に置くなら `sqlite_journal_mode = "delete"` を推奨する。既存ファイルへの HEAD 確認は `--deep-check` 指定時のみ行う。
 
 ## 仕組みの概要
 

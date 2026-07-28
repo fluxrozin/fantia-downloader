@@ -13,6 +13,8 @@ from fantia_downloader.archive_db import (
     relative_to_output,
     stable_post_dir,
 )
+from fantia_downloader.errors import StructureError
+from fantia_downloader.util import ensure_within_root, require_numeric_id
 
 logger = logging.getLogger(__name__)
 
@@ -34,18 +36,29 @@ class MigrateStats:
 def migrate_output_tree(
     output_dir: Path,
     *,
+    db_path: Path | None = None,
+    journal_mode: str = "wal",
     dry_run: bool = False,
     compute_hash: bool = False,
 ) -> MigrateStats:
     """旧 `{fanclub_id}_{name}/{post_id}_{title}/` を安定IDへ移し DB に登録する。"""
-    output_dir.mkdir(parents=True, exist_ok=True)
     stats = MigrateStats()
 
     if dry_run:
+        if not output_dir.is_dir():
+            logger.info("[dry-run] 出力ディレクトリが存在しない: %s", output_dir)
+            return stats
         _scan_and_plan(output_dir, stats)
         return stats
 
-    with ArchiveDb(output_dir) as db:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    ensure_within_root(output_dir, output_dir)
+
+    with ArchiveDb(
+        output_dir,
+        db_path=db_path,
+        journal_mode=journal_mode,
+    ) as db:
         for fanclub_dir in sorted(output_dir.iterdir()):
             if not fanclub_dir.is_dir():
                 continue
@@ -74,6 +87,9 @@ def migrate_output_tree(
                         stats=stats,
                         compute_hash=compute_hash,
                     )
+                except StructureError as exc:
+                    stats.errors += 1
+                    logger.error("migrate 失敗: %s (%s)", post_dir, exc)
                 except Exception as exc:  # noqa: BLE001
                     stats.errors += 1
                     logger.exception(
@@ -134,9 +150,23 @@ def _migrate_post(
     stats: MigrateStats,
     compute_hash: bool,
 ) -> None:
+    ensure_within_root(output_dir, src_post_dir)
+
     meta = _load_metadata(src_post_dir)
     if meta:
-        fanclub_id = str(meta.get("fanclub_id") or fanclub_id)
+        fanclub_id = require_numeric_id(
+            meta.get("fanclub_id") or fanclub_id,
+            "metadata.fanclub_id",
+        )
+        metadata_post_id = require_numeric_id(
+            meta.get("post_id") or post_id,
+            "metadata.post_id",
+        )
+        if metadata_post_id != post_id:
+            raise StructureError(
+                f"metadata post_id={metadata_post_id} と"
+                f" directory post_id={post_id} が一致しない"
+            )
         fanclub_name = str(meta.get("fanclub_name") or fanclub_name)
         title = str(meta.get("title") or title)
         posted_at = str(meta.get("posted_at") or "")
@@ -144,13 +174,18 @@ def _migrate_post(
         posted_at = ""
 
     dest_post_dir = stable_post_dir(output_dir, fanclub_id, post_id)
+    ensure_within_root(output_dir, dest_post_dir)
+    ensure_within_root(output_dir, dest_post_dir.parent)
+
     moved = False
     if src_post_dir.resolve() != dest_post_dir.resolve():
         dest_post_dir.parent.mkdir(parents=True, exist_ok=True)
+        ensure_within_root(output_dir, dest_post_dir.parent)
         if dest_post_dir.exists():
             # 既存安定パスへファイルをマージ
             for item in src_post_dir.iterdir():
                 target = dest_post_dir / item.name
+                ensure_within_root(output_dir, target)
                 if target.exists():
                     stats.skipped += 1
                     continue
@@ -195,6 +230,7 @@ def _migrate_post(
             if filename is None:
                 continue
             path = dest_post_dir / filename
+            ensure_within_root(output_dir, path)
             if not path.is_file() or path.stat().st_size <= 0:
                 continue
             sha256 = _hash_file(path) if compute_hash else None
@@ -212,6 +248,9 @@ def _migrate_post(
             )
             indexed_keys.add((content_id, file_id))
             stats.media_indexed += 1
+            item["local_filename"] = filename
+            item["relative_path"] = relative_to_output(output_dir, path)
+            item["url"] = url.split("?", 1)[0] if url else url
 
     # metadata が無い／不足する場合はファイル名から索引
     for path in dest_post_dir.iterdir():
@@ -226,12 +265,13 @@ def _migrate_post(
         if (content_id, file_id) in indexed_keys:
             continue
         sha256 = _hash_file(path) if compute_hash else None
+        rel = relative_to_output(output_dir, path)
         db.upsert_media_ok(
             post_id=post_id,
             content_id=content_id,
             file_id=file_id,
             category="unknown",
-            relative_path=relative_to_output(output_dir, path),
+            relative_path=rel,
             source_url=None,
             content_length=path.stat().st_size,
             etag=None,
@@ -239,6 +279,26 @@ def _migrate_post(
             sha256=sha256,
         )
         stats.media_indexed += 1
+        if meta is not None:
+            media_list.append(
+                {
+                    "content_id": content_id,
+                    "file_id": file_id,
+                    "content_category": "unknown",
+                    "url": "",
+                    "local_filename": path.name,
+                    "relative_path": rel,
+                }
+            )
+
+    # metadata.json の relative_path を新レイアウトに合わせて再構築する
+    if meta is not None:
+        meta["fanclub_id"] = fanclub_id
+        meta["fanclub_name"] = fanclub_name
+        meta["post_id"] = post_id
+        meta["title"] = title
+        meta["media"] = media_list
+        _write_metadata(dest_post_dir, meta)
 
     if moved:
         logger.info(
@@ -246,6 +306,14 @@ def _migrate_post(
             src_post_dir.name,
             dest_post_dir.relative_to(output_dir),
         )
+
+
+def _write_metadata(post_dir: Path, payload: dict) -> None:
+    path = post_dir / "metadata.json"
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
 
 def _parse_fanclub_dir(name: str) -> tuple[str, str] | None:

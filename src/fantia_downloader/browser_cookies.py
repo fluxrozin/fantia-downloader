@@ -7,6 +7,8 @@ import os
 import sys
 from pathlib import Path
 
+from fantia_downloader.util import is_fantia_cookie_domain
+
 logger = logging.getLogger(__name__)
 
 # CLI 名 -> rookiepy 関数名
@@ -89,6 +91,20 @@ def validate_profile_name(profile: str) -> str:
 
 def load_session_id_from_browser(spec: str) -> str:
     """ログイン済みブラウザから fantia.jp の _session_id を返す。"""
+    browser, profile = parse_browser_spec(spec)
+    if browser not in _BROWSER_FUNCS:
+        supported = ", ".join(supported_browsers())
+        raise ValueError(
+            f"未対応のブラウザである: {browser!r}。"
+            f" 対応: {supported}"
+        )
+    if profile is not None and browser not in _CHROMIUM_PROFILE_BROWSERS:
+        raise ValueError(
+            f"プロファイル指定は Chromium 系のみ対応である"
+            f"（指定: {browser}:{profile}）。"
+            " firefox などはプロファイル無しで指定すること。"
+        )
+
     try:
         import rookiepy
     except ImportError as exc:  # pragma: no cover
@@ -97,14 +113,6 @@ def load_session_id_from_browser(spec: str) -> str:
             " `uv sync --extra browser` でブラウザ連携を入れること。"
             " または --cookies-file / firefox を使うこと。"
         ) from exc
-
-    browser, profile = parse_browser_spec(spec)
-    if browser not in _BROWSER_FUNCS:
-        supported = ", ".join(supported_browsers())
-        raise ValueError(
-            f"未対応のブラウザである: {browser!r}。"
-            f" 対応: {supported}"
-        )
 
     try:
         cookies = _extract_cookies_rookie(rookiepy, browser, profile)
@@ -121,14 +129,17 @@ def _session_id_from_cookies(cookies: list[dict], spec: str) -> str:
         if cookie.get("name") != "_session_id":
             continue
         value = (cookie.get("value") or "").strip()
-        if value:
-            domain = cookie.get("domain") or ""
-            logger.debug(
-                "ブラウザ %s から _session_id を取得した (domain=%s)",
-                spec,
-                domain,
-            )
-            return value
+        if not value:
+            continue
+        domain = cookie.get("domain") or ""
+        if domain and not is_fantia_cookie_domain(str(domain)):
+            continue
+        logger.debug(
+            "ブラウザ %s から _session_id を取得した (domain=%s)",
+            spec,
+            domain,
+        )
+        return value
 
     raise ValueError(
         f"ブラウザ {spec!r} に fantia.jp の _session_id が見つからない。"

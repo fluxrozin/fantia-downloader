@@ -23,10 +23,14 @@ from fantia_downloader.errors import (
     AuthenticationError,
     CsrfError,
     FantiaError,
+    PermanentDownloadError,
+    RetryableDownloadError,
     StructureError,
 )
 from fantia_downloader.migrate import migrate_output_tree
+from fantia_downloader.output_lock import OutputLock, OutputLockError
 from fantia_downloader.urls import DownloadTarget, TargetKind, parse_cli_targets
+from fantia_downloader.util import is_fatal_io_error
 
 
 def positive_int(value: str) -> int:
@@ -115,6 +119,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="保存先ディレクトリ (default: 設定ファイルまたは downloads)",
     )
     parser.add_argument(
+        "--database",
+        type=Path,
+        default=None,
+        help="SQLite 索引パス (default: 設定または output/fantia-archive.sqlite)",
+    )
+    parser.add_argument(
+        "--deep-check",
+        action="store_true",
+        help="既存ファイルにも HEAD でリモート更新を確認する（既定はしない）",
+    )
+    parser.add_argument(
         "--concurrency",
         type=positive_int,
         default=None,
@@ -176,16 +191,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def build_migrate_parser() -> argparse.ArgumentParser:
+    default_config = default_config_path()
     parser = argparse.ArgumentParser(
         prog="fantia-downloader migrate",
         description="旧ディレクトリレイアウトを安定IDレイアウトへ移行し DB に登録する。",
     )
     parser.add_argument(
+        "--config",
+        type=Path,
+        help=f"設定ファイルのパス (default: {default_config})",
+    )
+    parser.add_argument(
         "-o",
         "--output",
         type=Path,
-        default=Path("downloads"),
-        help="対象の出力ディレクトリ (default: downloads)",
+        default=None,
+        help="対象の出力ディレクトリ (default: 設定または downloads)",
+    )
+    parser.add_argument(
+        "--database",
+        type=Path,
+        default=None,
+        help="SQLite 索引パス (default: 設定または output/fantia-archive.sqlite)",
     )
     parser.add_argument(
         "--dry-run",
@@ -231,8 +258,13 @@ def _run_target(
             raise
         except StructureError:
             raise
-        except Exception:
-            logging.exception("投稿 %s の処理に失敗した", post_id)
+        except (PermanentDownloadError, RetryableDownloadError) as exc:
+            logging.error("投稿 %s の処理に失敗した: %s", post_id, exc)
+            downloader.stats.failed += 1
+        except OSError as exc:
+            if is_fatal_io_error(exc):
+                raise
+            logging.error("投稿 %s の I/O 失敗: %s", post_id, exc)
             downloader.stats.failed += 1
 
 
@@ -279,14 +311,41 @@ def main_migrate(argv: list[str]) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)s %(message)s",
     )
-    output_dir = args.output
     try:
-        stats = migrate_output_tree(
-            output_dir,
-            dry_run=args.dry_run,
-            compute_hash=args.hash,
-        )
+        config = load_config(args.config)
+    except ValueError as exc:
+        logging.error("設定ファイルの読み込みに失敗した: %s", exc)
+        return 1
+
+    output_dir = args.output or config.output or Path("downloads")
+    database = args.database if args.database is not None else config.database
+    journal_mode = config.sqlite_journal_mode or "wal"
+
+    try:
+        if args.dry_run:
+            stats = migrate_output_tree(
+                output_dir,
+                db_path=database,
+                journal_mode=journal_mode,
+                dry_run=True,
+                compute_hash=args.hash,
+            )
+        else:
+            with OutputLock(output_dir):
+                stats = migrate_output_tree(
+                    output_dir,
+                    db_path=database,
+                    journal_mode=journal_mode,
+                    dry_run=False,
+                    compute_hash=args.hash,
+                )
+    except OutputLockError as exc:
+        logging.error("%s", exc)
+        return 1
     except OSError as exc:
+        logging.error("migrate に失敗した: %s", exc)
+        return 1
+    except RuntimeError as exc:
         logging.error("migrate に失敗した: %s", exc)
         return 1
     logging.info(
@@ -355,6 +414,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(exc))
 
     output_dir = args.output or config.output or Path("downloads")
+    database = args.database if args.database is not None else config.database
+    journal_mode = config.sqlite_journal_mode or "wal"
     concurrency = args.concurrency if args.concurrency is not None else (
         config.concurrency if config.concurrency is not None else 2
     )
@@ -373,24 +434,31 @@ def main(argv: list[str] | None = None) -> int:
         config.save_metadata if config.save_metadata is not None else True
     )
     hash_max_bytes = config.hash_max_bytes
+    check_remote_meta = bool(args.deep_check)
 
     warn_if_legacy_layout(output_dir)
 
     if args.verify:
         try:
-            output_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            logging.error("出力ディレクトリを作成できなかった: %s", exc)
+            with OutputLock(output_dir):
+                with ArchiveDb(
+                    output_dir,
+                    db_path=database,
+                    journal_mode=journal_mode,
+                ) as db:
+                    downloader = PostDownloader(
+                        client=None,  # type: ignore[arg-type]
+                        output_dir=output_dir,
+                        archive_db=db,
+                        dry_run=True,
+                    )
+                    return _run_verify(downloader, targets, limit=args.limit)
+        except OutputLockError as exc:
+            logging.error("%s", exc)
             return 1
-        with ArchiveDb(output_dir) as db:
-            # verify はネットワーク不要
-            downloader = PostDownloader(
-                client=None,  # type: ignore[arg-type]
-                output_dir=output_dir,
-                archive_db=db,
-                dry_run=True,
-            )
-            return _run_verify(downloader, targets, limit=args.limit)
+        except OSError as exc:
+            logging.error("verify に失敗した: %s", exc)
+            return 1
 
     try:
         session_id, source = resolve_session_id(
@@ -405,69 +473,101 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.info("認証情報のソース: %s", source)
     logging.info("保存先: %s", output_dir)
-
-    try:
-        if not args.dry_run:
-            output_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        logging.error("出力ディレクトリを作成できなかった: %s", exc)
-        return 1
+    if database is not None:
+        logging.info("DB: %s", database)
 
     try:
         with FantiaClient(session_id, request_interval=interval) as client:
             client.ensure_session()
-            output_dir.mkdir(parents=True, exist_ok=True)
-            with ArchiveDb(output_dir) as db:
-                downloader = PostDownloader(
-                    client,
+            if args.dry_run:
+                with ArchiveDb(
                     output_dir,
-                    db,
-                    concurrency=concurrency,
-                    include_thumb=include_thumb,
-                    save_metadata=save_metadata,
-                    dry_run=args.dry_run,
-                    hash_max_bytes=hash_max_bytes,
-                )
-
-                for target in targets:
-                    _run_target(
-                        downloader,
+                    db_path=database,
+                    journal_mode=journal_mode,
+                    readonly=True,
+                ) as db:
+                    downloader = PostDownloader(
                         client,
-                        target,
-                        limit=args.limit,
-                        max_pages=max_pages,
+                        output_dir,
+                        db,
+                        concurrency=concurrency,
+                        include_thumb=include_thumb,
+                        save_metadata=save_metadata,
+                        dry_run=True,
+                        hash_max_bytes=hash_max_bytes,
+                        check_remote_meta=check_remote_meta,
+                    )
+                    for target in targets:
+                        _run_target(
+                            downloader,
+                            client,
+                            target,
+                            limit=args.limit,
+                            max_pages=max_pages,
+                        )
+                    downloader.plan.log_summary()
+                    return 0
+
+            with OutputLock(output_dir):
+                with ArchiveDb(
+                    output_dir,
+                    db_path=database,
+                    journal_mode=journal_mode,
+                ) as db:
+                    downloader = PostDownloader(
+                        client,
+                        output_dir,
+                        db,
+                        concurrency=concurrency,
+                        include_thumb=include_thumb,
+                        save_metadata=save_metadata,
+                        dry_run=False,
+                        hash_max_bytes=hash_max_bytes,
+                        check_remote_meta=check_remote_meta,
                     )
 
-                downloader.plan.log_summary()
-                stats = downloader.stats
-                logging.info(
-                    "完了: posts=%s downloaded=%s skipped_existing=%s "
-                    "権限不足スキップ=%s unknown_visibility=%s "
-                    "failed=%s failed_permanent=%s dry_run=%s",
-                    stats.posts,
-                    stats.downloaded,
-                    stats.skipped_existing,
-                    stats.skipped_locked,
-                    stats.unknown_visibility,
-                    stats.failed,
-                    stats.failed_permanent,
-                    args.dry_run,
-                )
-                if stats.skipped_locked:
+                    for target in targets:
+                        _run_target(
+                            downloader,
+                            client,
+                            target,
+                            limit=args.limit,
+                            max_pages=max_pages,
+                        )
+
+                    downloader.plan.log_summary()
+                    stats = downloader.stats
                     logging.info(
-                        "権限不足スキップ %s 件は visible_status が閲覧不可の content である",
+                        "完了: posts=%s downloaded=%s skipped_existing=%s "
+                        "権限不足スキップ=%s unknown_visibility=%s "
+                        "failed=%s failed_permanent=%s dry_run=%s",
+                        stats.posts,
+                        stats.downloaded,
+                        stats.skipped_existing,
                         stats.skipped_locked,
-                    )
-                if stats.unknown_visibility:
-                    logging.warning(
-                        "未知の visible_status が %s 件ある。"
-                        "サイト仕様変更の可能性がある",
                         stats.unknown_visibility,
+                        stats.failed,
+                        stats.failed_permanent,
+                        False,
                     )
-                return 1 if (stats.failed or stats.failed_permanent) else 0
+                    if stats.skipped_locked:
+                        logging.info(
+                            "権限不足スキップ %s 件は visible_status が閲覧不可の content である",
+                            stats.skipped_locked,
+                        )
+                    if stats.unknown_visibility:
+                        logging.warning(
+                            "未知の visible_status が %s 件ある。"
+                            "サイト仕様変更の可能性がある",
+                            stats.unknown_visibility,
+                        )
+                    return 1 if (stats.failed or stats.failed_permanent) else 0
     except KeyboardInterrupt:
         logging.error("中断された")
         return 130
+    except OutputLockError as exc:
+        logging.error("%s", exc)
+        return 1
     except AuthenticationError as exc:
         logging.error("認証エラーのため停止する: %s", exc)
         return 2

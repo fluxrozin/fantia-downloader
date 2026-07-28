@@ -26,12 +26,14 @@ class AppConfig:
 
     cookies_file: Path | None = None
     output: Path | None = None
+    database: Path | None = None
     concurrency: int | None = None
     interval: float | None = None
     max_pages: int | None = None
     include_thumb: bool | None = None
     save_metadata: bool | None = None
     hash_max_bytes: int | None = None
+    sqlite_journal_mode: str | None = None
     source: str | None = None
 
 
@@ -53,26 +55,31 @@ def load_config(path: Path | None = None) -> AppConfig:
     base_dir = config_path.parent
     cfg = AppConfig(source=str(config_path))
 
-    cookies = raw.get("cookies_file")
-    if cookies is not None:
-        cfg.cookies_file = _resolve_path(str(cookies), base_dir)
+    if "cookies_file" in raw:
+        cfg.cookies_file = _resolve_path(
+            _as_path_string(raw["cookies_file"], "cookies_file"), base_dir
+        )
 
-    output = raw.get("output")
-    if output is not None:
-        cfg.output = _resolve_path(str(output), base_dir)
+    if "output" in raw:
+        cfg.output = _resolve_path(_as_path_string(raw["output"], "output"), base_dir)
+
+    if "database" in raw:
+        cfg.database = _resolve_path(
+            _as_path_string(raw["database"], "database"), base_dir
+        )
 
     if "concurrency" in raw:
-        cfg.concurrency = int(raw["concurrency"])
+        cfg.concurrency = _as_int(raw["concurrency"], "concurrency")
         if cfg.concurrency < 1:
             raise ValueError("concurrency は 1 以上である")
 
     if "interval" in raw:
-        cfg.interval = float(raw["interval"])
+        cfg.interval = _as_number(raw["interval"], "interval")
         if cfg.interval < 0:
             raise ValueError("interval は 0 以上である")
 
     if "max_pages" in raw:
-        cfg.max_pages = int(raw["max_pages"])
+        cfg.max_pages = _as_int(raw["max_pages"], "max_pages")
         if cfg.max_pages < 1:
             raise ValueError("max_pages は 1 以上である")
 
@@ -83,9 +90,15 @@ def load_config(path: Path | None = None) -> AppConfig:
         cfg.save_metadata = _as_bool(raw["save_metadata"], "save_metadata")
 
     if "hash_max_bytes" in raw:
-        cfg.hash_max_bytes = int(raw["hash_max_bytes"])
+        cfg.hash_max_bytes = _as_int(raw["hash_max_bytes"], "hash_max_bytes")
         if cfg.hash_max_bytes < 1:
             raise ValueError("hash_max_bytes は 1 以上である")
+
+    if "sqlite_journal_mode" in raw:
+        mode = _as_path_string(raw["sqlite_journal_mode"], "sqlite_journal_mode").lower()
+        if mode not in {"wal", "delete"}:
+            raise ValueError("sqlite_journal_mode は wal または delete である")
+        cfg.sqlite_journal_mode = mode
 
     logger.info("設定ファイルを読み込んだ: %s", config_path)
     return cfg
@@ -97,6 +110,24 @@ def _as_bool(value: object, field_name: str) -> bool:
     raise ValueError(f"{field_name} は真偽値であること（got {type(value).__name__}）")
 
 
+def _as_int(value: object, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} は整数であること（got {type(value).__name__}）")
+    return value
+
+
+def _as_number(value: object, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} は数値であること（got {type(value).__name__}）")
+    return float(value)
+
+
+def _as_path_string(value: object, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} は文字列であること（got {type(value).__name__}）")
+    return value
+
+
 def example_config_text() -> str:
     """サンプル config.toml の本文を返す。"""
     return f"""\
@@ -106,12 +137,19 @@ def example_config_text() -> str:
 # cookies.txt へのパス（相対パスはこのファイルと同じディレクトリ基準）
 cookies_file = "cookies.txt"
 
-# ダウンロード先
+# ダウンロード先（NAS/UNC 可）
 # Windows の UNC はスラッシュ推奨（二重引用符内の \\f は制御文字になる）:
 #   output = "//192.168.1.10/evs/fantia-download"
 # またはリテラル文字列（単引用符。バックスラッシュをそのまま書ける）:
 #   output = '\\\\192.168.1.10\\evs\\fantia-download'
 output = "downloads"
+
+# SQLite 索引のパス（未設定なら output/fantia-archive.sqlite）
+# NAS にメディアを置く場合はローカルパスを推奨:
+# database = "C:/Users/name/AppData/Local/fantia-downloader/archive.sqlite"
+
+# NAS 上に DB を置く場合は delete を推奨（WAL は SMB と相性が悪い）
+# sqlite_journal_mode = "delete"
 
 # メディア同時ダウンロード数
 concurrency = 2
@@ -145,7 +183,6 @@ def write_example_config(path: Path | None = None, *, force: bool = False) -> Pa
 
 def _resolve_path(value: str, base_dir: Path) -> Path:
     _reject_control_chars(value)
-    # UNC の //server/share は Windows のみバックスラッシュへ正規化する
     if sys.platform == "win32" and value.startswith("//"):
         normalized = value.replace("/", "\\")
     else:

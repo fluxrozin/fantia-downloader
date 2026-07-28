@@ -336,7 +336,7 @@ def test_plan_media_detects_collision(tmp_path: Path) -> None:
             dry_run=True,
             check_remote_meta=False,
         )
-        with pytest.raises(StructureError, match="出力パス衝突"):
+        with pytest.raises(StructureError, match="メディアキー衝突"):
             downloader._plan_media(info, tmp_path / "p")
 
 
@@ -761,6 +761,10 @@ def test_validate_media_url() -> None:
         validate_media_url("http://fantia.jp/a.jpg")
     with pytest.raises(PermanentDownloadError):
         validate_media_url("/relative")
+    with pytest.raises(PermanentDownloadError):
+        validate_media_url("https://evil.example/a.jpg")
+    with pytest.raises(PermanentDownloadError):
+        validate_media_url("https://127.0.0.1/a.jpg")
 
 
 def test_extract_csrf_token_attribute_order() -> None:

@@ -12,7 +12,7 @@ from http.cookiejar import Cookie
 from pathlib import Path
 from threading import Lock
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin
 
 import httpx
 
@@ -23,7 +23,11 @@ from fantia_downloader.errors import (
     RetryableDownloadError,
     StructureError,
 )
-from fantia_downloader.util import redact_url
+from fantia_downloader.util import (
+    looks_like_html_or_json,
+    redact_url,
+    validate_download_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,9 +41,9 @@ _REJECTED_MEDIA_CONTENT_TYPES = frozenset(
         "text/json",
     }
 )
-_ALLOWED_MEDIA_HOST_SUFFIXES = (".fantia.jp",)
-_ALLOWED_MEDIA_HOSTS = frozenset({"fantia.jp"})
 _SIGNIN_MARKERS = ("/sessions/signin", "/signin", "/login")
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_MAX_MEDIA_REDIRECTS = 5
 
 
 class FantiaClient:
@@ -121,6 +125,7 @@ class FantiaClient:
                 ),
             },
         )
+        _assert_not_signin_response(response)
         html = response.text
         self._update_csrf(html)
         return html
@@ -138,27 +143,88 @@ class FantiaClient:
         return post
 
     def probe_media_headers(self, url: str) -> dict[str, str] | None:
-        """可能なら HEAD でメディアメタを取得する。失敗時は None。"""
-        validate_media_url(url)
-        self._begin_request()
-        try:
-            response = self._client.request(
-                "HEAD",
-                url,
-                headers={
-                    "Accept": "*/*",
-                    "Referer": f"{ROOT}/",
-                },
-                timeout=self._download_timeout,
-                follow_redirects=True,
-            )
-        except httpx.TransportError as exc:
-            logger.debug("HEAD 失敗: %s (%s)", redact_url(url), exc)
-            return None
-        if response.status_code >= 400:
-            logger.debug("HEAD HTTP %s: %s", response.status_code, redact_url(url))
-            return None
-        return _extract_media_headers(response)
+        """可能なら HEAD でメディアメタを取得する。
+
+        405 など HEAD 非対応は None。401/403 は AuthenticationError。
+        一時エラーは GET と同様に再試行する。
+        """
+        last_error: Exception | None = None
+        for attempt in range(1, self._max_retries + 1):
+            wait_before_retry: float | None = None
+            self._begin_request()
+            try:
+                response = self._request_media_with_safe_redirects(
+                    "HEAD",
+                    url,
+                    headers={
+                        "Accept": "*/*",
+                        "Referer": f"{ROOT}/",
+                    },
+                )
+            except PermanentDownloadError:
+                raise
+            except AuthenticationError:
+                raise
+            except httpx.TransportError as exc:
+                logger.debug("HEAD 失敗: %s (%s)", redact_url(url), exc)
+                if attempt >= self._max_retries:
+                    return None
+                wait_before_retry = min(2 ** (attempt - 1), 30)
+                time.sleep(wait_before_retry)
+                continue
+
+            status = response.status_code
+            final = str(response.url) if response.url else url
+            if status in {401, 403}:
+                raise AuthenticationError(
+                    f"HEAD 認証失敗 ({status}): {redact_url(final)}"
+                )
+            if status == 429:
+                retry_after = _parse_retry_after(response)
+                wait_before_retry = (
+                    retry_after if retry_after is not None else min(2 ** (attempt - 1), 30)
+                )
+                self._set_blocked_until(wait_before_retry)
+                last_error = RetryableDownloadError(
+                    f"HEAD HTTP 429: {redact_url(final)}"
+                )
+                logger.warning(
+                    "HEAD 一時エラー 429 (attempt %s/%s)。%.1f 秒待機する",
+                    attempt,
+                    self._max_retries,
+                    wait_before_retry,
+                )
+            elif status == 405 or status == 501:
+                logger.debug("HEAD 非対応 (%s): %s", status, redact_url(url))
+                return None
+            elif status >= 500:
+                wait_before_retry = min(2 ** (attempt - 1), 30)
+                last_error = RetryableDownloadError(
+                    f"HEAD HTTP {status}: {redact_url(final)}"
+                )
+                logger.warning(
+                    "HEAD 一時エラー %s (attempt %s/%s)。%.1f 秒待機する",
+                    status,
+                    attempt,
+                    self._max_retries,
+                    wait_before_retry,
+                )
+            elif status >= 400:
+                raise PermanentDownloadError(
+                    f"HEAD HTTP {status}: {redact_url(final)}"
+                )
+            else:
+                validate_download_url(final)
+                return _extract_media_headers(response)
+
+            if wait_before_retry is not None and attempt < self._max_retries:
+                time.sleep(wait_before_retry)
+                continue
+            break
+
+        if last_error is not None:
+            raise last_error
+        return None
 
     def download_to_file(
         self,
@@ -175,12 +241,14 @@ class FantiaClient:
         応答ボディはメモリに載せない。リクエスト開始間隔だけロックで制御する。
         Content-Type / 最終 URL は書き込み前に検証する。
         条件付きヘッダで 304 のときは not_modified=1 を返す。
+        リダイレクトは接続前に各 Location を検証する。
         """
-        validate_media_url(url)
+        validate_download_url(url)
         last_error: Exception | None = None
         for attempt in range(1, self._max_retries + 1):
             wait_before_retry: float | None = None
             self._begin_request()
+            current = url
             try:
                 req_headers = {
                     "Accept": "*/*",
@@ -191,65 +259,98 @@ class FantiaClient:
                 if last_modified:
                     req_headers["If-Modified-Since"] = last_modified
 
-                with self._client.stream(
-                    "GET",
-                    url,
-                    headers=req_headers,
-                    timeout=self._download_timeout,
-                    follow_redirects=True,
-                ) as response:
-                    status = response.status_code
-                    safe_url = redact_url(str(response.url) if response.url else url)
-                    if status == 304:
-                        response.read()
-                        return {
-                            "not_modified": "1",
-                            "content-type": "",
-                            "content-length": "",
-                            "etag": etag or "",
-                            "last-modified": last_modified or "",
-                            "sha256": "",
-                            "written": "0",
-                        }
-                    if status == 401:
-                        raise AuthenticationError(f"認証失敗 (401): {safe_url}")
-                    if status == 403:
-                        raise AuthenticationError(f"アクセス拒否 (403): {safe_url}")
-                    if status == 404:
-                        raise PermanentDownloadError(
-                            f"リソースが見つからない (404): {safe_url}"
+                for _redirect in range(_MAX_MEDIA_REDIRECTS + 1):
+                    validate_download_url(current)
+                    with self._client.stream(
+                        "GET",
+                        current,
+                        headers=req_headers,
+                        timeout=self._download_timeout,
+                        follow_redirects=False,
+                    ) as response:
+                        status = response.status_code
+                        if status in _REDIRECT_STATUSES:
+                            location = response.headers.get("location")
+                            if not location:
+                                raise PermanentDownloadError(
+                                    f"Locationのないリダイレクト: {redact_url(current)}"
+                                )
+                            response.read()
+                            current = urljoin(str(response.url), location)
+                            continue
+
+                        safe_url = redact_url(
+                            str(response.url) if response.url else current
                         )
-                    if status == 429 or status >= 500:
-                        retry_after = _parse_retry_after(response)
-                        wait_before_retry = (
-                            retry_after
-                            if retry_after is not None
-                            else min(2 ** (attempt - 1), 30)
-                        )
-                        if status == 429:
-                            self._set_blocked_until(wait_before_retry)
-                        response.read()
-                        last_error = RetryableDownloadError(f"HTTP {status}: {safe_url}")
-                        logger.warning(
-                            "一時エラー %s (attempt %s/%s)。%.1f 秒待機する",
-                            status,
-                            attempt,
-                            self._max_retries,
-                            wait_before_retry,
-                        )
-                    elif status >= 400:
-                        response.read()
-                        raise PermanentDownloadError(f"HTTP {status}: {safe_url}")
-                    else:
-                        _assert_media_response(response, url)
+                        if status == 304:
+                            response.read()
+                            return {
+                                "not_modified": "1",
+                                "content-type": "",
+                                "content-length": "",
+                                "etag": etag or "",
+                                "last-modified": last_modified or "",
+                                "sha256": "",
+                                "written": "0",
+                            }
+                        if status == 401:
+                            raise AuthenticationError(f"認証失敗 (401): {safe_url}")
+                        if status == 403:
+                            raise AuthenticationError(f"アクセス拒否 (403): {safe_url}")
+                        if status == 404:
+                            raise PermanentDownloadError(
+                                f"リソースが見つからない (404): {safe_url}"
+                            )
+                        if status == 429 or status >= 500:
+                            retry_after = _parse_retry_after(response)
+                            wait_before_retry = (
+                                retry_after
+                                if retry_after is not None
+                                else min(2 ** (attempt - 1), 30)
+                            )
+                            if status == 429:
+                                self._set_blocked_until(wait_before_retry)
+                            response.read()
+                            last_error = RetryableDownloadError(
+                                f"HTTP {status}: {safe_url}"
+                            )
+                            logger.warning(
+                                "一時エラー %s (attempt %s/%s)。%.1f 秒待機する",
+                                status,
+                                attempt,
+                                self._max_retries,
+                                wait_before_retry,
+                            )
+                            break
+                        if status >= 400:
+                            response.read()
+                            raise PermanentDownloadError(f"HTTP {status}: {safe_url}")
+
+                        validate_download_url(str(response.url))
+                        _assert_media_response(response, current)
                         headers = _extract_media_headers(response)
                         digest = hashlib.sha256() if compute_sha256 else None
                         written = 0
                         hashing = compute_sha256
+                        first_chunk_checked = False
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         with dest.open("wb") as fh:
                             for chunk in response.iter_bytes(chunk_size=256 * 1024):
                                 if chunk:
+                                    if not first_chunk_checked:
+                                        first_chunk_checked = True
+                                        content_type = (
+                                            headers.get("content-type") or ""
+                                        ).split(";", 1)[0].strip().lower()
+                                        if (
+                                            not content_type
+                                            or content_type
+                                            == "application/octet-stream"
+                                        ) and looks_like_html_or_json(chunk):
+                                            raise AuthenticationError(
+                                                "メディアの代わりに HTML/JSON らしき"
+                                                f" 応答が返された: {safe_url}"
+                                            )
                                     fh.write(chunk)
                                     written += len(chunk)
                                     if hashing and digest is not None:
@@ -282,9 +383,11 @@ class FantiaClient:
                         )
                         headers["not_modified"] = "0"
                         return headers
-            except (PermanentDownloadError, AuthenticationError):
+                else:
+                    raise PermanentDownloadError("リダイレクト回数が上限を超えた")
+            except (PermanentDownloadError, AuthenticationError, OSError):
                 raise
-            except (RetryableDownloadError, httpx.TransportError, OSError, TimeoutError) as exc:
+            except (RetryableDownloadError, httpx.TransportError, TimeoutError) as exc:
                 last_error = (
                     exc
                     if isinstance(exc, RetryableDownloadError)
@@ -299,6 +402,35 @@ class FantiaClient:
 
         assert last_error is not None
         raise last_error
+
+    def _request_media_with_safe_redirects(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        max_redirects: int = _MAX_MEDIA_REDIRECTS,
+    ) -> httpx.Response:
+        """メディア向けリクエスト。各リダイレクト先を接続前に検証する。"""
+        current = url
+        for _ in range(max_redirects + 1):
+            validate_download_url(current)
+            response = self._client.request(
+                method,
+                current,
+                headers=headers,
+                follow_redirects=False,
+                timeout=self._download_timeout,
+            )
+            if response.status_code not in _REDIRECT_STATUSES:
+                return response
+            location = response.headers.get("location")
+            if not location:
+                raise PermanentDownloadError(
+                    f"Locationのないリダイレクト: {redact_url(current)}"
+                )
+            current = urljoin(str(response.url), location)
+        raise PermanentDownloadError("リダイレクト回数が上限を超えた")
 
     def _begin_request(self) -> None:
         """リクエスト開始前の間隔制御（本体の読み取りはロック外）。"""
@@ -511,19 +643,8 @@ def create_fantia_cookies(session_id: str) -> httpx.Cookies:
 
 
 def validate_media_url(url: str) -> None:
-    """ダウンロード URL のスキームとホストを検証する。"""
-    parsed = urlparse(url)
-    if parsed.scheme != "https":
-        raise PermanentDownloadError(f"HTTPS以外のURLを拒否した: {redact_url(url)}")
-
-    host = (parsed.hostname or "").lower()
-    if not host:
-        raise PermanentDownloadError("ホスト名のないURLを拒否した")
-
-    if host in _ALLOWED_MEDIA_HOSTS or host.endswith(_ALLOWED_MEDIA_HOST_SUFFIXES):
-        return
-
-    logger.debug("Fantia 外ホストへのメディア取得を許可する: %s", host)
+    """後方互換。validate_download_url に委譲する。"""
+    validate_download_url(url)
 
 
 def is_authenticated_me_response(data: dict[str, Any]) -> bool:
@@ -572,6 +693,19 @@ def _extract_media_headers(response: httpx.Response) -> dict[str, str]:
         "etag": response.headers.get("etag", ""),
         "last-modified": response.headers.get("last-modified", ""),
     }
+
+
+def _assert_not_signin_response(response: httpx.Response) -> None:
+    final_url = str(response.url).lower() if response.url else ""
+    if any(marker in final_url for marker in _SIGNIN_MARKERS):
+        raise AuthenticationError(
+            f"ログイン画面へリダイレクトされた: {redact_url(str(response.url))}"
+        )
+    content_type = response.headers.get("content-type", "").lower()
+    if "text/html" in content_type:
+        text_head = response.text[:2000].lower()
+        if 'name="password"' in text_head or "sessions/signin" in text_head:
+            raise AuthenticationError("ログインフォームが返された（未認証の可能性）")
 
 
 def _assert_media_response(response: httpx.Response, request_url: str) -> None:

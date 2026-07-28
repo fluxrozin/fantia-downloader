@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Lock
 
 from fantia_downloader.archive_db import (
+    STATUS_OK,
     ArchiveDb,
     local_file_matches_record,
     relative_to_output,
@@ -28,9 +29,11 @@ from fantia_downloader.extractor import extract_post_info
 from fantia_downloader.models import MediaFile, PostInfo
 from fantia_downloader.util import (
     extension_from_url,
+    is_fatal_io_error,
     redact_url,
     sanitize_filename,
     sanitize_media_id,
+    shorten_filename,
 )
 
 logger = logging.getLogger(__name__)
@@ -91,7 +94,7 @@ class PostDownloader:
         save_metadata: bool = True,
         dry_run: bool = False,
         hash_max_bytes: int | None = None,
-        check_remote_meta: bool = True,
+        check_remote_meta: bool = False,
     ) -> None:
         if concurrency < 1:
             raise ValueError("concurrency は 1 以上である")
@@ -215,12 +218,11 @@ class PostDownloader:
         limit: int | None = None,
     ) -> None:
         """DB 上 ok のファイルを読み直し、hash/size を検証する。"""
-        records = self._db.iter_ok_media(
+        for record in self._db.iter_ok_media(
             fanclub_id=fanclub_id,
             post_id=post_id,
             limit=limit,
-        )
-        for record in records:
+        ):
             path = self._output_dir / record.relative_path
             if not path.is_file():
                 self.stats.verified_mismatch += 1
@@ -233,6 +235,12 @@ class PostDownloader:
             size = path.stat().st_size
             if record.content_length is not None and size != record.content_length:
                 self.stats.verified_mismatch += 1
+                self._db.mark_media_corrupt(
+                    record.post_id,
+                    record.content_id,
+                    record.file_id,
+                    f"size mismatch db={record.content_length} local={size}",
+                )
                 logger.warning(
                     "verify: サイズ不一致 %s (db=%s local=%s)",
                     record.relative_path,
@@ -242,8 +250,19 @@ class PostDownloader:
                 continue
 
             if not record.sha256:
+                digest = hashlib.sha256()
+                with path.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(256 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                actual = digest.hexdigest()
                 self._db.mark_verified(
-                    record.post_id, record.content_id, record.file_id
+                    record.post_id,
+                    record.content_id,
+                    record.file_id,
+                    sha256=actual,
                 )
                 self.stats.verified_ok += 1
                 continue
@@ -258,6 +277,12 @@ class PostDownloader:
             actual = digest.hexdigest()
             if actual != record.sha256:
                 self.stats.verified_mismatch += 1
+                self._db.mark_media_corrupt(
+                    record.post_id,
+                    record.content_id,
+                    record.file_id,
+                    "sha256 mismatch",
+                )
                 logger.warning("verify: sha256 不一致 %s", record.relative_path)
                 continue
 
@@ -275,16 +300,31 @@ class PostDownloader:
         post_dir: Path,
     ) -> list[tuple[tuple[MediaFile, Path], bool]]:
         planned: list[tuple[tuple[MediaFile, Path], bool]] = []
-        seen: dict[Path, MediaFile] = {}
+        seen_paths: dict[Path, MediaFile] = {}
+        seen_keys: set[tuple[str, str]] = set()
         for media in info.media:
+            key = (media.content_id, media.file_id)
+            if key in seen_keys:
+                raise StructureError(
+                    f"メディアキー衝突: content_id={media.content_id} "
+                    f"file_id={media.file_id}"
+                )
+            seen_keys.add(key)
+
             dest = post_dir / self._media_filename(media)
-            if dest in seen:
+            if dest in seen_paths:
                 raise StructureError(
                     f"出力パス衝突: {dest} "
-                    f"({seen[dest].file_id}, {media.file_id})"
+                    f"({seen_paths[dest].file_id}, {media.file_id})"
                 )
-            seen[dest] = media
-            skip = self._should_skip(info.post_id, media, dest)
+            seen_paths[dest] = media
+
+            skip = self._should_skip(
+                info.post_id,
+                media,
+                dest,
+                mutate_state=not self._dry_run,
+            )
             if skip:
                 self.stats.skipped_existing += 1
                 self.plan.media_existing += 1
@@ -293,20 +333,46 @@ class PostDownloader:
             planned.append(((media, dest), skip))
         return planned
 
-    def _should_skip(self, post_id: str, media: MediaFile, dest: Path) -> bool:
+    def _should_skip(
+        self,
+        post_id: str,
+        media: MediaFile,
+        dest: Path,
+        *,
+        mutate_state: bool = True,
+    ) -> bool:
         record = self._db.get_media(post_id, media.content_id, media.file_id)
         if record is None:
-            # DB 無しでも実ファイルがあれば取り込む（migrate 前の救済はしない。再DL）
             return False
 
         if not local_file_matches_record(self._output_dir, record):
-            if record.status == "ok":
-                self._db.mark_media_missing(post_id, media.content_id, media.file_id)
+            if mutate_state and record.status == STATUS_OK:
+                self._db.mark_media_missing(
+                    post_id, media.content_id, media.file_id
+                )
             return False
 
-        # リモートメタが取れ、かつ保存済み etag/lm/cl と不一致なら再取得
-        if self._check_remote_meta and (record.etag or record.last_modified or record.content_length is not None):
-            remote = self._client.probe_media_headers(media.url)
+        current_source = redact_url(media.url)
+        if (
+            record.source_url
+            and current_source
+            and record.source_url != current_source
+        ):
+            logger.info(
+                "メディアURLが変化したため再取得する: %s",
+                dest.name,
+            )
+            return False
+
+        if self._check_remote_meta and (
+            record.etag
+            or record.last_modified
+            or record.content_length is not None
+        ):
+            try:
+                remote = self._client.probe_media_headers(media.url)
+            except (AuthenticationError, RetryableDownloadError):
+                raise
             if remote is not None and _remote_meta_changed(record, remote):
                 logger.info(
                     "リモートメタが変化したため再取得する: %s",
@@ -314,7 +380,8 @@ class PostDownloader:
                 )
                 return False
 
-        self._db.touch_checked(post_id, media.content_id, media.file_id)
+        if mutate_state:
+            self._db.touch_checked(post_id, media.content_id, media.file_id)
         return True
 
     def _post_dir(self, info: PostInfo) -> Path:
@@ -424,7 +491,11 @@ class PostDownloader:
                         media.file_id,
                         exc,
                     )
-                except Exception as exc:
+                except OSError as exc:
+                    if is_fatal_io_error(exc):
+                        for pending in futures:
+                            pending.cancel()
+                        raise
                     with self._lock:
                         self.stats.failed += 1
                     self._db.mark_media_failed(
@@ -436,19 +507,28 @@ class PostDownloader:
                         source_url=media.url,
                         error=str(exc),
                     )
-                    logger.exception(
-                        "ダウンロード失敗: post=%s file=%s url=%s",
+                    logger.error(
+                        "I/O 失敗: post=%s file=%s (%s)",
                         info.post_id,
                         media.file_id,
-                        redact_url(media.url),
+                        exc,
                     )
+                except Exception:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
 
     def _download_one(self, info: PostInfo, media: MediaFile, dest: Path) -> None:
         """1ファイルを保存する。HTTP 再試行は FantiaClient に集約する。"""
         tmp = dest.with_suffix(dest.suffix + ".part")
         record = self._db.get_media(info.post_id, media.content_id, media.file_id)
-        etag = record.etag if record else None
-        last_modified = record.last_modified if record else None
+        local_valid = (
+            record is not None
+            and record.status == STATUS_OK
+            and local_file_matches_record(self._output_dir, record)
+        )
+        etag = record.etag if local_valid else None
+        last_modified = record.last_modified if local_valid else None
         try:
             headers = self._client.download_to_file(
                 media.url,
@@ -460,6 +540,10 @@ class PostDownloader:
             )
             if headers.get("not_modified") == "1":
                 self._cleanup_part(tmp)
+                if not local_valid or not dest.is_file():
+                    raise RetryableDownloadError(
+                        "ローカルファイルが無効なのに304が返された"
+                    )
                 self._db.touch_checked(
                     info.post_id, media.content_id, media.file_id
                 )
@@ -523,6 +607,12 @@ class PostDownloader:
         if name_part:
             parts.append(name_part)
         filename = "_".join(p for p in parts if p) + ext
+        filename = shorten_filename(
+            filename,
+            content_id=content_id,
+            file_id=file_id,
+            ext=ext,
+        )
         if Path(filename).name != filename:
             raise StructureError(f"不正なファイル名になった: {filename!r}")
         return filename

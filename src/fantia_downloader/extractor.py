@@ -7,6 +7,7 @@ import logging
 from typing import Any
 from urllib.parse import urljoin
 
+from fantia_downloader.util import require_numeric_id
 from fantia_downloader.models import (
     KNOWN_LOCKED_STATUSES,
     MediaFile,
@@ -36,11 +37,13 @@ def classify_visibility(status: str) -> VisibilityKind:
 def extract_post_info(post: dict[str, Any], *, include_thumb: bool = False) -> PostInfo:
     """API 応答の post オブジェクトから PostInfo を構築する。"""
     fanclub = post.get("fanclub") or {}
+    post_id = require_numeric_id(post["id"], "post.id")
+    fanclub_id = require_numeric_id(fanclub.get("id"), "fanclub.id")
     info = PostInfo(
-        post_id=str(post["id"]),
+        post_id=post_id,
         title=str(post.get("title") or ""),
         posted_at=str(post.get("posted_at") or ""),
-        fanclub_id=str(fanclub.get("id") or ""),
+        fanclub_id=fanclub_id,
         fanclub_name=str(fanclub.get("name") or ""),
     )
 

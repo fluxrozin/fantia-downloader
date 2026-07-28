@@ -10,6 +10,7 @@ from pathlib import Path
 from fantia_downloader.browser_cookies import load_session_id_from_browser
 from fantia_downloader.errors import AuthenticationError
 from fantia_downloader.util import (
+    is_fantia_cookie_domain,
     load_session_id_from_file,
     load_session_id_from_netscape_text,
     parse_session_id,
@@ -64,7 +65,7 @@ def load_session_id_from_stdin() -> str:
         if line.startswith("_session_id="):
             return parse_session_id(line)
         parts = line.split("\t")
-        if len(parts) >= 7 and parts[5] == "_session_id" and "fantia.jp" in parts[0]:
+        if len(parts) >= 7 and parts[5] == "_session_id" and is_fantia_cookie_domain(parts[0]):
             if parts[6]:
                 return parts[6]
 

@@ -128,9 +128,10 @@ def test_redownload_when_file_deleted(tmp_path: Path) -> None:
         )
         planned = downloader._plan_media(info, post_dir)
         assert planned[0][1] is False
-        missing = db.get_media("20", "100", "1")
-        assert missing is not None
-        assert missing.status == "missing"
+        # dry_run では DB を更新しない
+        record = db.get_media("20", "100", "1")
+        assert record is not None
+        assert record.status == "ok"
 
 
 def test_title_change_keeps_stable_path(tmp_path: Path) -> None:
