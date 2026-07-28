@@ -2,17 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
-import shutil
-import socket
-import subprocess
 import sys
-import tempfile
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -46,24 +38,6 @@ _CHROMIUM_PROFILE_BROWSERS = frozenset(
 )
 
 _FANTIA_DOMAINS = ["fantia.jp"]
-_FANTIA_URL = "https://fantia.jp/"
-
-# プロファイルコピー時に省略する重いディレクトリ
-_COPY_SKIP_DIRS = frozenset(
-    {
-        "Cache",
-        "Code Cache",
-        "GPUCache",
-        "GrShaderCache",
-        "ShaderCache",
-        "GraphiteDawnCache",
-        "DawnGraphiteCache",
-        "DawnWebGPUCache",
-        "Service Worker",
-        "Blob",
-        "File System",
-    }
-)
 
 
 def supported_browsers() -> list[str]:
@@ -90,13 +64,27 @@ def parse_browser_spec(spec: str) -> tuple[str, str | None]:
     if ":" in text:
         browser, profile = text.split(":", 1)
         browser = browser.strip().lower()
-        profile = profile.strip()
+        profile = validate_profile_name(profile.strip())
         if not browser:
             raise ValueError(f"ブラウザ名が不正である: {spec!r}")
-        if not profile:
-            raise ValueError(f"プロファイル名が空である: {spec!r}")
         return browser, profile
     return text.lower(), None
+
+
+def validate_profile_name(profile: str) -> str:
+    """プロファイル名のパストラバーサルを拒否する。"""
+    text = profile.strip()
+    if not text:
+        raise ValueError("プロファイル名が空である")
+    if text in {".", ".."}:
+        raise ValueError(f"プロファイル名が不正である: {profile!r}")
+    if "/" in text or "\\" in text or ".." in text:
+        raise ValueError(
+            f"プロファイル名にパス区切りや '..' は使えない: {profile!r}"
+        )
+    if Path(text).is_absolute():
+        raise ValueError(f"プロファイル名に絶対パスは使えない: {profile!r}")
+    return text
 
 
 def load_session_id_from_browser(spec: str) -> str:
@@ -106,7 +94,8 @@ def load_session_id_from_browser(spec: str) -> str:
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError(
             "rookiepy がインストールされていない。"
-            " `uv sync` で依存関係を入れ直すこと。"
+            " `uv sync --extra browser` でブラウザ連携を入れること。"
+            " または --cookies-file / firefox を使うこと。"
         ) from exc
 
     browser, profile = parse_browser_spec(spec)
@@ -118,8 +107,8 @@ def load_session_id_from_browser(spec: str) -> str:
         )
 
     try:
-        cookies = _extract_cookies(rookiepy, browser, profile)
-    except (ValueError, RuntimeError):
+        cookies = _extract_cookies_rookie(rookiepy, browser, profile)
+    except ValueError:
         raise
     except Exception as exc:
         raise RuntimeError(_format_extract_error(browser, profile, exc)) from exc
@@ -146,25 +135,6 @@ def _session_id_from_cookies(cookies: list[dict], spec: str) -> str:
         " Fantia にログイン済みか確認し、必要ならブラウザを終了して再試行すること。"
         " または --cookies-file で cookies.txt を渡すこと。"
     )
-
-
-def _extract_cookies(rookiepy: object, browser: str, profile: str | None) -> list[dict]:
-    try:
-        return _extract_cookies_rookie(rookiepy, browser, profile)
-    except ValueError:
-        raise
-    except Exception as exc:
-        if (
-            browser in _CHROMIUM_PROFILE_BROWSERS
-            and _is_appbound_or_decrypt_error(exc)
-        ):
-            logger.info(
-                "App-Bound 暗号化のためブラウザ CDP 経由で再試行する"
-                "（%s を完全終了しておくこと）",
-                browser,
-            )
-            return _extract_cookies_via_cdp(browser, profile or "Default")
-        raise
 
 
 def _extract_cookies_rookie(
@@ -195,302 +165,6 @@ def _extract_cookies_rookie(
 
     chromium_based = getattr(rookiepy, "chromium_based")
     return list(chromium_based(str(key_path), str(db_path), _FANTIA_DOMAINS))
-
-
-def _is_appbound_or_decrypt_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    needles = (
-        "appbound",
-        "app-bound",
-        "app bound",
-        "running as admin",
-        "decrypt",
-        "dpapi",
-    )
-    return any(n in msg for n in needles)
-
-
-def _extract_cookies_via_cdp(browser: str, profile: str) -> list[dict]:
-    """プロファイルを一時ディレクトリへコピーし、CDP で Cookie を取得する。
-
-    Chrome / Edge は標準 User Data への remote debugging を拒否するため、
-    コピーした非標準ディレクトリでブラウザ自身に復号させる。
-    """
-    exe = _chromium_executable(browser)
-    if exe is None:
-        raise RuntimeError(
-            f"{browser} の実行ファイルが見つからない。"
-            " パスを確認するか --cookies-file を使うこと。"
-        )
-
-    user_data = _chromium_user_data_dir(browser)
-    profile_dir = user_data / profile
-    cookies_db = _chromium_cookies_db(user_data, profile)
-    if not profile_dir.is_dir():
-        raise RuntimeError(f"プロファイルディレクトリが見つからない: {profile_dir}")
-    if not cookies_db.is_file():
-        raise RuntimeError(f"Cookie DB が見つからない: {cookies_db}")
-
-    tmp = Path(tempfile.mkdtemp(prefix=f"fantia-{browser}-"))
-    proc: subprocess.Popen[bytes] | None = None
-    try:
-        try:
-            _copy_chromium_profile(user_data, profile, tmp)
-        except OSError as exc:
-            raise RuntimeError(
-                f"Cookie DB をコピーできなかった ({exc})。"
-                f" {browser} をタスクマネージャ含め完全終了してから再試行すること。"
-            ) from exc
-
-        port = _pick_free_port()
-        args = [
-            str(exe),
-            f"--user-data-dir={tmp}",
-            f"--remote-debugging-port={port}",
-            "--remote-allow-origins=*",
-            f"--profile-directory={profile}",
-            "--headless=new",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            _FANTIA_URL,
-        ]
-        logger.debug("CDP 起動: %s", " ".join(args))
-        proc = subprocess.Popen(
-            args,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            _wait_for_cdp(port, timeout=40.0)
-            # ページ読み込み待ち
-            time.sleep(1.5)
-            return _cdp_get_fantia_cookies(port)
-        except Exception as exc:
-            raise RuntimeError(
-                f"CDP 経由の Cookie 取得に失敗した ({exc})。"
-                f" {browser} を完全終了して再試行するか、"
-                " firefox / --cookies-file を使うこと。"
-            ) from exc
-    finally:
-        if proc is not None:
-            _terminate_process(proc)
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-def _copy_chromium_profile(user_data: Path, profile: str, dest_root: Path) -> None:
-    """CDP 用に Local State とプロファイルを一時領域へコピーする。"""
-    local_state = user_data / "Local State"
-    if not local_state.is_file():
-        raise RuntimeError(f"Local State が見つからない: {local_state}")
-    shutil.copy2(local_state, dest_root / "Local State")
-
-    src_profile = user_data / profile
-    dst_profile = dest_root / profile
-    dst_profile.mkdir(parents=True, exist_ok=True)
-
-    for item in src_profile.iterdir():
-        if item.name in _COPY_SKIP_DIRS:
-            continue
-        target = dst_profile / item.name
-        if item.is_dir():
-            shutil.copytree(item, target, dirs_exist_ok=True)
-        else:
-            shutil.copy2(item, target)
-
-
-def _cdp_get_fantia_cookies(port: int) -> list[dict]:
-    import websocket
-
-    with urllib.request.urlopen(
-        f"http://127.0.0.1:{port}/json/list", timeout=5
-    ) as resp:
-        targets = json.loads(resp.read().decode("utf-8"))
-
-    page = next(
-        (
-            t
-            for t in targets
-            if t.get("type") == "page"
-            and t.get("webSocketDebuggerUrl")
-            and "fantia.jp" in (t.get("url") or "")
-        ),
-        None,
-    )
-    if page is None:
-        page = next(
-            (
-                t
-                for t in targets
-                if t.get("type") == "page" and t.get("webSocketDebuggerUrl")
-            ),
-            None,
-        )
-    if page is None:
-        raise RuntimeError("CDP の page ターゲットが見つからない")
-
-    ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=20)
-    try:
-        _cdp_call(ws, "Network.enable")
-        result = _cdp_call(ws, "Network.getCookies", {"urls": [_FANTIA_URL]})
-        cookies = result.get("cookies")
-        if cookies:
-            return list(cookies)
-
-        # フォールバック
-        result = _cdp_call(ws, "Network.getAllCookies")
-        cookies = result.get("cookies") or []
-        filtered: list[dict] = []
-        for cookie in cookies:
-            domain = (cookie.get("domain") or "").lstrip(".").lower()
-            if domain == "fantia.jp" or domain.endswith(".fantia.jp"):
-                filtered.append(cookie)
-        return filtered
-    finally:
-        ws.close()
-
-
-def _cdp_call(
-    ws: object, method: str, params: dict | None = None, timeout: float = 15.0
-) -> dict:
-    req_id = 1
-    payload = {"id": req_id, "method": method}
-    if params is not None:
-        payload["params"] = params
-    ws.send(json.dumps(payload))  # type: ignore[attr-defined]
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        raw = ws.recv()  # type: ignore[attr-defined]
-        msg = json.loads(raw)
-        if msg.get("id") != req_id:
-            continue
-        if "error" in msg:
-            raise RuntimeError(msg["error"])
-        return dict(msg.get("result") or {})
-    raise TimeoutError(f"CDP {method} がタイムアウトした")
-
-
-def _wait_for_cdp(port: int, timeout: float) -> str:
-    deadline = time.monotonic() + timeout
-    last_error: Exception | None = None
-    url = f"http://127.0.0.1:{port}/json/version"
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(url, timeout=1.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            ws_url = data.get("webSocketDebuggerUrl")
-            if ws_url:
-                return str(ws_url)
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-            last_error = exc
-            time.sleep(0.25)
-    raise TimeoutError(
-        f"デバッグポート {port} に接続できない"
-        + (f" ({last_error})" if last_error else "")
-    )
-
-
-def _pick_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5)
-
-
-def _chromium_executable(browser: str) -> Path | None:
-    """インストール済み Chromium 系ブラウザの実行ファイルを探す。"""
-    home = Path.home()
-    candidates: list[Path] = []
-
-    if sys.platform == "win32":
-        local = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
-        pf = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
-        pf86 = Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
-        mapping: dict[str, list[Path]] = {
-            "chrome": [
-                pf / "Google" / "Chrome" / "Application" / "chrome.exe",
-                pf86 / "Google" / "Chrome" / "Application" / "chrome.exe",
-                local / "Google" / "Chrome" / "Application" / "chrome.exe",
-            ],
-            "chromium": [
-                pf / "Chromium" / "Application" / "chrome.exe",
-                local / "Chromium" / "Application" / "chrome.exe",
-            ],
-            "edge": [
-                pf86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-                pf / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-            ],
-            "brave": [
-                pf / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
-                local
-                / "BraveSoftware"
-                / "Brave-Browser"
-                / "Application"
-                / "brave.exe",
-            ],
-            "vivaldi": [
-                local / "Vivaldi" / "Application" / "vivaldi.exe",
-                pf / "Vivaldi" / "Application" / "vivaldi.exe",
-            ],
-            "opera": [
-                local / "Programs" / "Opera" / "opera.exe",
-                pf / "Opera" / "opera.exe",
-            ],
-            "opera_gx": [
-                local / "Programs" / "Opera GX" / "opera.exe",
-                pf / "Opera GX" / "opera.exe",
-            ],
-        }
-        candidates = mapping.get(browser, [])
-    elif sys.platform == "darwin":
-        apps = Path("/Applications")
-        mapping = {
-            "chrome": [apps / "Google Chrome.app/Contents/MacOS/Google Chrome"],
-            "chromium": [apps / "Chromium.app/Contents/MacOS/Chromium"],
-            "edge": [apps / "Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
-            "brave": [apps / "Brave Browser.app/Contents/MacOS/Brave Browser"],
-            "vivaldi": [apps / "Vivaldi.app/Contents/MacOS/Vivaldi"],
-            "opera": [apps / "Opera.app/Contents/MacOS/Opera"],
-            "opera_gx": [apps / "Opera GX.app/Contents/MacOS/Opera"],
-        }
-        candidates = mapping.get(browser, [])
-    else:
-        names = {
-            "chrome": ["google-chrome", "google-chrome-stable", "chrome"],
-            "chromium": ["chromium", "chromium-browser"],
-            "edge": ["microsoft-edge", "microsoft-edge-stable"],
-            "brave": ["brave-browser", "brave"],
-            "vivaldi": ["vivaldi"],
-            "opera": ["opera"],
-            "opera_gx": ["opera-gx"],
-        }
-        for name in names.get(browser, []):
-            found = _which(name)
-            if found:
-                return found
-        return None
-
-    for path in candidates:
-        if path.is_file():
-            return path
-    return None
-
-
-def _which(name: str) -> Path | None:
-    from shutil import which
-
-    found = which(name)
-    return Path(found) if found else None
 
 
 def _chromium_user_data_dir(browser: str) -> Path:
@@ -556,8 +230,26 @@ def _chromium_cookies_db(user_data: Path, profile: str) -> Path:
 
 def _format_extract_error(browser: str, profile: str | None, exc: Exception) -> str:
     label = f"{browser}:{profile}" if profile else browser
-    return (
+    msg = str(exc).lower()
+    appbound = any(
+        n in msg
+        for n in (
+            "appbound",
+            "app-bound",
+            "app bound",
+            "running as admin",
+            "decrypt",
+            "dpapi",
+        )
+    )
+    base = (
         f"ブラウザ {label!r} から Cookie を取得できなかった ({exc})。"
         " Chrome / Edge 系では対象ブラウザを完全終了して再試行すること。"
-        " それでも失敗する場合は firefox または --cookies-file を使うこと。"
     )
+    if appbound:
+        return (
+            base
+            + " App-Bound 暗号化のため Chrome / Edge からの直接取得はできない。"
+            " firefox または --cookies-file を使うこと。"
+        )
+    return base + " それでも失敗する場合は firefox または --cookies-file を使うこと。"

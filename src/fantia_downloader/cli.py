@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from fantia_downloader import __version__
+from fantia_downloader.archive_db import ArchiveDb
 from fantia_downloader.auth import default_cookies_path, resolve_session_id
 from fantia_downloader.browser_cookies import supported_browsers
 from fantia_downloader.client import FantiaClient
@@ -17,9 +18,29 @@ from fantia_downloader.config import (
     write_example_config,
 )
 from fantia_downloader.crawler import DEFAULT_MAX_PAGES, iter_fanclub_post_ids
-from fantia_downloader.downloader import PostDownloader
-from fantia_downloader.errors import AuthenticationError, StructureError
+from fantia_downloader.downloader import PostDownloader, warn_if_legacy_layout
+from fantia_downloader.errors import (
+    AuthenticationError,
+    CsrfError,
+    FantiaError,
+    StructureError,
+)
+from fantia_downloader.migrate import migrate_output_tree
 from fantia_downloader.urls import DownloadTarget, TargetKind, parse_cli_targets
+
+
+def positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("1以上を指定すること")
+    return parsed
+
+
+def nonnegative_float(value: str) -> float:
+    parsed = float(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("0以上を指定すること")
+    return parsed
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,12 +51,15 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Fantia のファンクラブ投稿画像を一括ダウンロードする。"
             " 第一引数には Fantia URL を渡す。"
+            " `migrate` サブコマンドで旧レイアウトを移行できる。"
         ),
         epilog=(
             "例:\n"
             "  fantia-downloader https://fantia.jp/fanclubs/12345\n"
             "  fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser chrome\n"
             "  fantia-downloader https://fantia.jp/posts/67890 --dry-run\n"
+            "  fantia-downloader --verify https://fantia.jp/fanclubs/12345\n"
+            "  fantia-downloader migrate -o downloads --dry-run\n"
             "  fantia-downloader --init-config\n"
             "  fantia-downloader fanclub 12345\n"
             "  fantia-downloader post 67890"
@@ -74,7 +98,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="BROWSER[:PROFILE]",
         help=(
             "ログイン済みブラウザから fantia.jp の _session_id を取得する"
-            f"（例: chrome, firefox, chrome:Profile 1）。対応: {browsers}"
+            f"（例: chrome, firefox, chrome:Profile 1）。対応: {browsers}。"
+            " 要: uv sync --extra browser"
         ),
     )
     parser.add_argument(
@@ -91,13 +116,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--concurrency",
-        type=int,
+        type=positive_int,
         default=None,
         help="メディア同時ダウンロード数 (default: 設定ファイルまたは 2)",
     )
     parser.add_argument(
         "--interval",
-        type=float,
+        type=nonnegative_float,
         default=None,
         help="リクエスト間隔秒 (default: 設定ファイルまたは 0.5)",
     )
@@ -118,15 +143,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="ダウンロードせず取得計画のみ表示する",
     )
     parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="DB 上の完了ファイルの size/sha256 を検証する（ダウンロードはしない）",
+    )
+    parser.add_argument(
         "-l",
         "--limit",
-        type=int,
+        type=positive_int,
         default=None,
-        help="ファンクラブ処理時の投稿数上限",
+        help="ファンクラブ処理時の投稿数上限（--verify 時は検証件数上限）",
     )
     parser.add_argument(
         "--max-pages",
-        type=int,
+        type=positive_int,
         default=None,
         help=(
             "ファンクラブ一覧ページの上限 "
@@ -141,6 +171,37 @@ def build_parser() -> argparse.ArgumentParser:
             "Fantia URL（fanclubs / posts）。"
             "互換として fanclub <id> / post <id> も可"
         ),
+    )
+    return parser
+
+
+def build_migrate_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fantia-downloader migrate",
+        description="旧ディレクトリレイアウトを安定IDレイアウトへ移行し DB に登録する。",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=Path("downloads"),
+        help="対象の出力ディレクトリ (default: downloads)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="移動せず計画のみ表示する",
+    )
+    parser.add_argument(
+        "--hash",
+        action="store_true",
+        help="移行時にファイルの sha256 を計算して DB に保存する",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="デバッグログを出力する",
     )
     return parser
 
@@ -165,23 +226,94 @@ def _run_target(
         max_pages=max_pages,
     ):
         try:
-            downloader.process_post(post_id)
+            downloader.process_post(post_id, expected_fanclub_id=target.id)
         except AuthenticationError:
+            raise
+        except StructureError:
             raise
         except Exception:
             logging.exception("投稿 %s の処理に失敗した", post_id)
             downloader.stats.failed += 1
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
+def _run_verify(
+    downloader: PostDownloader,
+    targets: list[DownloadTarget],
+    *,
+    limit: int | None,
+) -> int:
+    if not targets:
+        downloader.verify_media(limit=limit)
+    else:
+        remaining = limit
+        for target in targets:
+            if remaining is not None and remaining <= 0:
+                break
+            if target.kind == TargetKind.FANCLUB:
+                before = downloader.stats.verified_ok + downloader.stats.verified_mismatch
+                downloader.verify_media(fanclub_id=target.id, limit=remaining)
+                used = (
+                    downloader.stats.verified_ok
+                    + downloader.stats.verified_mismatch
+                    - before
+                )
+                if remaining is not None:
+                    remaining -= used
+            else:
+                downloader.verify_media(post_id=target.id, limit=1)
+                if remaining is not None:
+                    remaining -= 1
+
+    logging.info(
+        "verify 完了: ok=%s mismatch=%s",
+        downloader.stats.verified_ok,
+        downloader.stats.verified_mismatch,
+    )
+    return 1 if downloader.stats.verified_mismatch else 0
+
+
+def main_migrate(argv: list[str]) -> int:
+    parser = build_migrate_parser()
     args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)s %(message)s",
+    )
+    output_dir = args.output
+    try:
+        stats = migrate_output_tree(
+            output_dir,
+            dry_run=args.dry_run,
+            compute_hash=args.hash,
+        )
+    except OSError as exc:
+        logging.error("migrate に失敗した: %s", exc)
+        return 1
+    logging.info(
+        "migrate 完了: posts_moved=%s files_moved=%s media_indexed=%s "
+        "skipped=%s errors=%s dry_run=%s",
+        stats.posts_moved,
+        stats.files_moved,
+        stats.media_indexed,
+        stats.skipped,
+        stats.errors,
+        args.dry_run,
+    )
+    return 1 if stats.errors else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] == "migrate":
+        return main_migrate(raw[1:])
+
+    parser = build_parser()
+    args = parser.parse_args(raw)
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)s %(message)s",
     )
-    # 署名付き CDN URL などが冗長に出ないようにする
     if not args.verbose:
         logging.getLogger("httpx").setLevel(logging.WARNING)
         logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -203,8 +335,11 @@ def main(argv: list[str] | None = None) -> int:
             "--cookies-file と --cookies-from-browser は同時に指定できない"
         )
 
-    if not args.targets:
-        parser.error("TARGET（Fantia URL など）を指定すること。--init-config も可。")
+    if not args.targets and not args.verify:
+        parser.error(
+            "TARGET（Fantia URL など）を指定すること。"
+            " --init-config / migrate / --verify も可。"
+        )
 
     try:
         config = load_config(args.config)
@@ -212,10 +347,12 @@ def main(argv: list[str] | None = None) -> int:
         logging.error("設定ファイルの読み込みに失敗した: %s", exc)
         return 1
 
-    try:
-        targets = parse_cli_targets(list(args.targets))
-    except ValueError as exc:
-        parser.error(str(exc))
+    targets: list[DownloadTarget] = []
+    if args.targets:
+        try:
+            targets = parse_cli_targets(list(args.targets))
+        except ValueError as exc:
+            parser.error(str(exc))
 
     output_dir = args.output or config.output or Path("downloads")
     concurrency = args.concurrency if args.concurrency is not None else (
@@ -235,73 +372,117 @@ def main(argv: list[str] | None = None) -> int:
     save_metadata = False if args.no_metadata else (
         config.save_metadata if config.save_metadata is not None else True
     )
+    hash_max_bytes = config.hash_max_bytes
 
-    session_id, source = resolve_session_id(
-        cookies_file=args.cookies_file,
-        cookies_from_browser=args.cookies_from_browser,
-        cookie=args.cookie,
-        config_cookies_file=config.cookies_file,
-    )
+    warn_if_legacy_layout(output_dir)
+
+    if args.verify:
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            logging.error("出力ディレクトリを作成できなかった: %s", exc)
+            return 1
+        with ArchiveDb(output_dir) as db:
+            # verify はネットワーク不要
+            downloader = PostDownloader(
+                client=None,  # type: ignore[arg-type]
+                output_dir=output_dir,
+                archive_db=db,
+                dry_run=True,
+            )
+            return _run_verify(downloader, targets, limit=args.limit)
+
+    try:
+        session_id, source = resolve_session_id(
+            cookies_file=args.cookies_file,
+            cookies_from_browser=args.cookies_from_browser,
+            cookie=args.cookie,
+            config_cookies_file=config.cookies_file,
+        )
+    except (AuthenticationError, OSError, ValueError) as exc:
+        logging.error("%s", exc)
+        return 2
+
     logging.info("認証情報のソース: %s", source)
     logging.info("保存先: %s", output_dir)
 
-    if not args.dry_run:
-        output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if not args.dry_run:
+            output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logging.error("出力ディレクトリを作成できなかった: %s", exc)
+        return 1
 
     try:
         with FantiaClient(session_id, request_interval=interval) as client:
             client.ensure_session()
-            downloader = PostDownloader(
-                client,
-                output_dir,
-                concurrency=concurrency,
-                include_thumb=include_thumb,
-                save_metadata=save_metadata,
-                dry_run=args.dry_run,
-            )
-
-            for target in targets:
-                _run_target(
-                    downloader,
+            output_dir.mkdir(parents=True, exist_ok=True)
+            with ArchiveDb(output_dir) as db:
+                downloader = PostDownloader(
                     client,
-                    target,
-                    limit=args.limit,
-                    max_pages=max_pages,
+                    output_dir,
+                    db,
+                    concurrency=concurrency,
+                    include_thumb=include_thumb,
+                    save_metadata=save_metadata,
+                    dry_run=args.dry_run,
+                    hash_max_bytes=hash_max_bytes,
                 )
 
-            downloader.plan.log_summary()
-            stats = downloader.stats
-            logging.info(
-                "完了: posts=%s downloaded=%s skipped_existing=%s "
-                "権限不足スキップ=%s unknown_visibility=%s "
-                "failed=%s failed_permanent=%s dry_run=%s",
-                stats.posts,
-                stats.downloaded,
-                stats.skipped_existing,
-                stats.skipped_locked,
-                stats.unknown_visibility,
-                stats.failed,
-                stats.failed_permanent,
-                args.dry_run,
-            )
-            if stats.skipped_locked:
+                for target in targets:
+                    _run_target(
+                        downloader,
+                        client,
+                        target,
+                        limit=args.limit,
+                        max_pages=max_pages,
+                    )
+
+                downloader.plan.log_summary()
+                stats = downloader.stats
                 logging.info(
-                    "権限不足スキップ %s 件は visible_status が閲覧不可の content である",
+                    "完了: posts=%s downloaded=%s skipped_existing=%s "
+                    "権限不足スキップ=%s unknown_visibility=%s "
+                    "failed=%s failed_permanent=%s dry_run=%s",
+                    stats.posts,
+                    stats.downloaded,
+                    stats.skipped_existing,
                     stats.skipped_locked,
-                )
-            if stats.unknown_visibility:
-                logging.warning(
-                    "未知の visible_status が %s 件ある。"
-                    "サイト仕様変更の可能性がある",
                     stats.unknown_visibility,
+                    stats.failed,
+                    stats.failed_permanent,
+                    args.dry_run,
                 )
-            return 1 if (stats.failed or stats.failed_permanent) else 0
+                if stats.skipped_locked:
+                    logging.info(
+                        "権限不足スキップ %s 件は visible_status が閲覧不可の content である",
+                        stats.skipped_locked,
+                    )
+                if stats.unknown_visibility:
+                    logging.warning(
+                        "未知の visible_status が %s 件ある。"
+                        "サイト仕様変更の可能性がある",
+                        stats.unknown_visibility,
+                    )
+                return 1 if (stats.failed or stats.failed_permanent) else 0
+    except KeyboardInterrupt:
+        logging.error("中断された")
+        return 130
     except AuthenticationError as exc:
         logging.error("認証エラーのため停止する: %s", exc)
+        return 2
+    except CsrfError as exc:
+        logging.error("CSRF エラーのため停止する: %s", exc)
         return 2
     except StructureError as exc:
         logging.error("構造エラーのため停止する: %s", exc)
         return 3
+    except FantiaError as exc:
+        logging.error("処理を停止する: %s", exc)
+        return 1
+    except (OSError, ValueError) as exc:
+        logging.error("処理を停止する: %s", exc)
+        return 1
 
 
 if __name__ == "__main__":

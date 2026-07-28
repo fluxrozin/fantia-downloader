@@ -2,25 +2,36 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-import time
+import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import Lock
 
-import httpx
-
+from fantia_downloader.archive_db import (
+    ArchiveDb,
+    local_file_matches_record,
+    relative_to_output,
+    stable_post_dir,
+)
 from fantia_downloader.client import FantiaClient
 from fantia_downloader.errors import (
     AuthenticationError,
     PermanentDownloadError,
     RetryableDownloadError,
+    StructureError,
 )
 from fantia_downloader.extractor import extract_post_info
 from fantia_downloader.models import MediaFile, PostInfo
-from fantia_downloader.util import extension_from_url, sanitize_filename
+from fantia_downloader.util import (
+    extension_from_url,
+    redact_url,
+    sanitize_filename,
+    sanitize_media_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +46,8 @@ class DownloadStats:
     unknown_visibility: int = 0
     failed: int = 0
     failed_permanent: int = 0
+    verified_ok: int = 0
+    verified_mismatch: int = 0
 
 
 @dataclass(slots=True)
@@ -71,29 +84,36 @@ class PostDownloader:
         self,
         client: FantiaClient,
         output_dir: Path,
+        archive_db: ArchiveDb,
         *,
         concurrency: int = 2,
         include_thumb: bool = False,
         save_metadata: bool = True,
         dry_run: bool = False,
-        max_retries: int = 3,
+        hash_max_bytes: int | None = None,
+        check_remote_meta: bool = True,
     ) -> None:
         if concurrency < 1:
             raise ValueError("concurrency は 1 以上である")
-        if max_retries < 1:
-            raise ValueError("max_retries は 1 以上である")
         self._client = client
         self._output_dir = output_dir
+        self._db = archive_db
         self._concurrency = concurrency
         self._include_thumb = include_thumb
         self._save_metadata = save_metadata
         self._dry_run = dry_run
-        self._max_retries = max_retries
+        self._hash_max_bytes = hash_max_bytes
+        self._check_remote_meta = check_remote_meta
         self._lock = Lock()
         self.stats = DownloadStats()
         self.plan = DownloadPlan()
 
-    def process_post(self, post_id: str) -> PostInfo | None:
+    def process_post(
+        self,
+        post_id: str,
+        *,
+        expected_fanclub_id: str | None = None,
+    ) -> PostInfo | None:
         """1投稿を解析し、dry-run でなければ保存する。"""
         try:
             post = self._client.fetch_post(post_id)
@@ -111,6 +131,15 @@ class PostDownloader:
             return None
 
         info = extract_post_info(post, include_thumb=self._include_thumb)
+        if (
+            expected_fanclub_id is not None
+            and info.fanclub_id
+            and info.fanclub_id != expected_fanclub_id
+        ):
+            raise StructureError(
+                f"投稿 {post_id} の fanclub_id={info.fanclub_id} が"
+                f" 指定ファンクラブ {expected_fanclub_id} と一致しない"
+            )
         self.stats.posts += 1
         self.plan.posts += 1
         self.stats.skipped_locked += info.locked_count
@@ -147,9 +176,20 @@ class PostDownloader:
             )
             return info
 
+        if info.fanclub_id:
+            self._db.upsert_fanclub(
+                info.fanclub_id, info.fanclub_name or info.fanclub_id
+            )
+            self._db.upsert_post(
+                post_id=info.post_id,
+                fanclub_id=info.fanclub_id,
+                title=info.title,
+                posted_at=info.posted_at,
+            )
+
         post_dir.mkdir(parents=True, exist_ok=True)
         if self._save_metadata:
-            self._write_metadata(post_dir, info, post)
+            self._write_metadata(post_dir, info, post, planned_paths)
 
         if not info.media:
             logger.info("投稿 %s にダウンロード可能なメディアが無い", post_id)
@@ -167,34 +207,135 @@ class PostDownloader:
         self._download_media(info, planned_paths)
         return info
 
+    def verify_media(
+        self,
+        *,
+        fanclub_id: str | None = None,
+        post_id: str | None = None,
+        limit: int | None = None,
+    ) -> None:
+        """DB 上 ok のファイルを読み直し、hash/size を検証する。"""
+        records = self._db.iter_ok_media(
+            fanclub_id=fanclub_id,
+            post_id=post_id,
+            limit=limit,
+        )
+        for record in records:
+            path = self._output_dir / record.relative_path
+            if not path.is_file():
+                self.stats.verified_mismatch += 1
+                self._db.mark_media_missing(
+                    record.post_id, record.content_id, record.file_id
+                )
+                logger.warning("verify: ファイル欠損 %s", record.relative_path)
+                continue
+
+            size = path.stat().st_size
+            if record.content_length is not None and size != record.content_length:
+                self.stats.verified_mismatch += 1
+                logger.warning(
+                    "verify: サイズ不一致 %s (db=%s local=%s)",
+                    record.relative_path,
+                    record.content_length,
+                    size,
+                )
+                continue
+
+            if not record.sha256:
+                self._db.mark_verified(
+                    record.post_id, record.content_id, record.file_id
+                )
+                self.stats.verified_ok += 1
+                continue
+
+            digest = hashlib.sha256()
+            with path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(256 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+            actual = digest.hexdigest()
+            if actual != record.sha256:
+                self.stats.verified_mismatch += 1
+                logger.warning("verify: sha256 不一致 %s", record.relative_path)
+                continue
+
+            self._db.mark_verified(
+                record.post_id,
+                record.content_id,
+                record.file_id,
+                sha256=actual,
+            )
+            self.stats.verified_ok += 1
+
     def _plan_media(
         self,
         info: PostInfo,
         post_dir: Path,
     ) -> list[tuple[tuple[MediaFile, Path], bool]]:
         planned: list[tuple[tuple[MediaFile, Path], bool]] = []
+        seen: dict[Path, MediaFile] = {}
         for media in info.media:
             dest = post_dir / self._media_filename(media)
-            exists = dest.exists() and dest.stat().st_size > 0
-            if exists:
+            if dest in seen:
+                raise StructureError(
+                    f"出力パス衝突: {dest} "
+                    f"({seen[dest].file_id}, {media.file_id})"
+                )
+            seen[dest] = media
+            skip = self._should_skip(info.post_id, media, dest)
+            if skip:
                 self.stats.skipped_existing += 1
                 self.plan.media_existing += 1
             else:
                 self.plan.media_new += 1
-            planned.append(((media, dest), exists))
+            planned.append(((media, dest), skip))
         return planned
 
+    def _should_skip(self, post_id: str, media: MediaFile, dest: Path) -> bool:
+        record = self._db.get_media(post_id, media.content_id, media.file_id)
+        if record is None:
+            # DB 無しでも実ファイルがあれば取り込む（migrate 前の救済はしない。再DL）
+            return False
+
+        if not local_file_matches_record(self._output_dir, record):
+            if record.status == "ok":
+                self._db.mark_media_missing(post_id, media.content_id, media.file_id)
+            return False
+
+        # リモートメタが取れ、かつ保存済み etag/lm/cl と不一致なら再取得
+        if self._check_remote_meta and (record.etag or record.last_modified or record.content_length is not None):
+            remote = self._client.probe_media_headers(media.url)
+            if remote is not None and _remote_meta_changed(record, remote):
+                logger.info(
+                    "リモートメタが変化したため再取得する: %s",
+                    dest.name,
+                )
+                return False
+
+        self._db.touch_checked(post_id, media.content_id, media.file_id)
+        return True
+
     def _post_dir(self, info: PostInfo) -> Path:
-        fanclub = sanitize_filename(f"{info.fanclub_id}_{info.fanclub_name}")
-        post = sanitize_filename(f"{info.post_id}_{info.title}")
-        return self._output_dir / fanclub / post
+        if not info.fanclub_id:
+            raise StructureError(f"投稿 {info.post_id} に fanclub_id が無い")
+        return stable_post_dir(self._output_dir, info.fanclub_id, info.post_id)
 
     def _write_metadata(
         self,
         post_dir: Path,
         info: PostInfo,
         raw_post: dict,
+        planned: list[tuple[tuple[MediaFile, Path], bool]],
     ) -> None:
+        media_payload = []
+        for (media, dest), _exists in planned:
+            item = asdict(media)
+            item["url"] = redact_url(media.url)
+            item["local_filename"] = dest.name
+            item["relative_path"] = relative_to_output(self._output_dir, dest)
+            media_payload.append(item)
         payload = {
             "post_id": info.post_id,
             "title": info.title,
@@ -209,14 +350,17 @@ class PostDownloader:
                 }
                 for s in info.skipped_contents
             ],
-            "media": [asdict(m) for m in info.media],
+            "media": media_payload,
             "raw_keys": sorted(raw_post.keys()),
         }
         path = post_dir / "metadata.json"
-        path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        tmp = path.with_suffix(".json.part")
+        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp.replace(path)
 
     def _download_media(
         self,
@@ -230,7 +374,7 @@ class PostDownloader:
         workers = min(self._concurrency, len(tasks))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
-                pool.submit(self._download_one, media, dest): (media, dest)
+                pool.submit(self._download_one, info, media, dest): (media, dest)
                 for media, dest in tasks
             }
             for future in as_completed(futures):
@@ -240,9 +384,22 @@ class PostDownloader:
                     with self._lock:
                         self.stats.downloaded += 1
                     logger.info("保存した: %s", dest)
+                except AuthenticationError:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
                 except PermanentDownloadError as exc:
                     with self._lock:
                         self.stats.failed_permanent += 1
+                    self._db.mark_media_failed(
+                        post_id=info.post_id,
+                        content_id=media.content_id,
+                        file_id=media.file_id,
+                        category=media.content_category,
+                        relative_path=relative_to_output(self._output_dir, dest),
+                        source_url=media.url,
+                        error=str(exc),
+                    )
                     logger.error(
                         "恒久失敗: post=%s file=%s (%s)",
                         info.post_id,
@@ -252,74 +409,83 @@ class PostDownloader:
                 except RetryableDownloadError as exc:
                     with self._lock:
                         self.stats.failed += 1
+                    self._db.mark_media_failed(
+                        post_id=info.post_id,
+                        content_id=media.content_id,
+                        file_id=media.file_id,
+                        category=media.content_category,
+                        relative_path=relative_to_output(self._output_dir, dest),
+                        source_url=media.url,
+                        error=str(exc),
+                    )
                     logger.error(
                         "再試行後も失敗: post=%s file=%s (%s)",
                         info.post_id,
                         media.file_id,
                         exc,
                     )
-                except Exception:
+                except Exception as exc:
                     with self._lock:
                         self.stats.failed += 1
+                    self._db.mark_media_failed(
+                        post_id=info.post_id,
+                        content_id=media.content_id,
+                        file_id=media.file_id,
+                        category=media.content_category,
+                        relative_path=relative_to_output(self._output_dir, dest),
+                        source_url=media.url,
+                        error=str(exc),
+                    )
                     logger.exception(
                         "ダウンロード失敗: post=%s file=%s url=%s",
                         info.post_id,
                         media.file_id,
-                        media.url,
+                        redact_url(media.url),
                     )
 
-    def _download_one(self, media: MediaFile, dest: Path) -> None:
-        """1ファイルを保存する。一時失敗は指数バックオフで再試行する。"""
-        last_error: Exception | None = None
+    def _download_one(self, info: PostInfo, media: MediaFile, dest: Path) -> None:
+        """1ファイルを保存する。HTTP 再試行は FantiaClient に集約する。"""
         tmp = dest.with_suffix(dest.suffix + ".part")
-
-        for attempt in range(1, self._max_retries + 1):
-            try:
-                headers = self._client.download_to_file(media.url, tmp)
-                content_type = (headers.get("content-type") or "").lower()
-                if content_type and not any(
-                    token in content_type
-                    for token in (
-                        "image/",
-                        "video/",
-                        "audio/",
-                        "octet-stream",
-                        "binary",
-                        "application/",
-                    )
-                ):
-                    logger.warning(
-                        "想定外の Content-Type=%s: %s",
-                        content_type,
-                        dest.name,
-                    )
-                tmp.replace(dest)
+        record = self._db.get_media(info.post_id, media.content_id, media.file_id)
+        etag = record.etag if record else None
+        last_modified = record.last_modified if record else None
+        try:
+            headers = self._client.download_to_file(
+                media.url,
+                tmp,
+                etag=etag,
+                last_modified=last_modified,
+                compute_sha256=True,
+                hash_max_bytes=self._hash_max_bytes,
+            )
+            if headers.get("not_modified") == "1":
+                self._cleanup_part(tmp)
+                self._db.touch_checked(
+                    info.post_id, media.content_id, media.file_id
+                )
                 return
-            except (PermanentDownloadError, AuthenticationError):
-                self._cleanup_part(tmp)
-                raise
-            except (RetryableDownloadError, httpx.TransportError, OSError, TimeoutError) as exc:
-                last_error = (
-                    exc
-                    if isinstance(exc, RetryableDownloadError)
-                    else RetryableDownloadError(str(exc))
-                )
-                self._cleanup_part(tmp)
-                if attempt >= self._max_retries:
-                    break
-                wait = min(2 ** (attempt - 1), 30)
-                logger.warning(
-                    "ダウンロードを再試行する %s/%s: %s (%s)。%.1f 秒待機",
-                    attempt,
-                    self._max_retries,
-                    dest.name,
-                    exc,
-                    wait,
-                )
-                time.sleep(wait)
 
-        assert last_error is not None
-        raise last_error
+            tmp.replace(dest)
+            length_raw = headers.get("content-length") or headers.get("written") or ""
+            content_length = int(length_raw) if length_raw.isdigit() else None
+            sha256 = headers.get("sha256") or None
+            if not sha256:
+                sha256 = None
+            self._db.upsert_media_ok(
+                post_id=info.post_id,
+                content_id=media.content_id,
+                file_id=media.file_id,
+                category=media.content_category,
+                relative_path=relative_to_output(self._output_dir, dest),
+                source_url=media.url,
+                content_length=content_length,
+                etag=headers.get("etag") or None,
+                last_modified=headers.get("last-modified") or None,
+                sha256=sha256,
+            )
+        except Exception:
+            self._cleanup_part(tmp)
+            raise
 
     @staticmethod
     def _cleanup_part(tmp: Path) -> None:
@@ -341,9 +507,63 @@ class PostDownloader:
             else:
                 name_part = sanitize_filename(hint.name)
 
-        parts = [media.content_id]
-        if media.file_id and media.file_id != media.content_id:
-            parts.append(media.file_id)
+        content_id = sanitize_media_id(
+            media.content_id or "unknown",
+            field_name="content_id",
+        )
+        file_id = (
+            sanitize_media_id(media.file_id, field_name="file_id")
+            if media.file_id
+            else ""
+        )
+
+        parts = [content_id]
+        if file_id and file_id != content_id:
+            parts.append(file_id)
         if name_part:
             parts.append(name_part)
-        return "_".join(p for p in parts if p) + ext
+        filename = "_".join(p for p in parts if p) + ext
+        if Path(filename).name != filename:
+            raise StructureError(f"不正なファイル名になった: {filename!r}")
+        return filename
+
+
+def _remote_meta_changed(record: object, remote: dict[str, str]) -> bool:
+    from fantia_downloader.archive_db import MediaRecord
+
+    assert isinstance(record, MediaRecord)
+    remote_etag = (remote.get("etag") or "").strip()
+    remote_lm = (remote.get("last-modified") or "").strip()
+    remote_cl = (remote.get("content-length") or "").strip()
+
+    if record.etag and remote_etag and record.etag != remote_etag:
+        return True
+    if record.last_modified and remote_lm and record.last_modified != remote_lm:
+        return True
+    if record.content_length is not None and remote_cl.isdigit():
+        if record.content_length != int(remote_cl):
+            return True
+    return False
+
+
+def warn_if_legacy_layout(output_dir: Path) -> None:
+    """旧 `{id}_{name}` レイアウトを検知したら migrate を案内する。"""
+    if not output_dir.is_dir():
+        return
+    for child in output_dir.iterdir():
+        if not child.is_dir():
+            continue
+        name = child.name
+        if name.startswith("fanclub_"):
+            continue
+        if name.startswith(".") or name == "fantia-archive.sqlite":
+            continue
+        # fanclub_id_name 形式の簡易検知
+        if "_" in name and name.split("_", 1)[0].isdigit():
+            logger.warning(
+                "旧レイアウトのディレクトリを検出した: %s。"
+                " `fantia-downloader migrate -o %s` を実行すること。",
+                name,
+                output_dir,
+            )
+            return

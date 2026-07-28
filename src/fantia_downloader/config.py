@@ -31,6 +31,7 @@ class AppConfig:
     max_pages: int | None = None
     include_thumb: bool | None = None
     save_metadata: bool | None = None
+    hash_max_bytes: int | None = None
     source: str | None = None
 
 
@@ -76,13 +77,24 @@ def load_config(path: Path | None = None) -> AppConfig:
             raise ValueError("max_pages は 1 以上である")
 
     if "include_thumb" in raw:
-        cfg.include_thumb = bool(raw["include_thumb"])
+        cfg.include_thumb = _as_bool(raw["include_thumb"], "include_thumb")
 
     if "save_metadata" in raw:
-        cfg.save_metadata = bool(raw["save_metadata"])
+        cfg.save_metadata = _as_bool(raw["save_metadata"], "save_metadata")
+
+    if "hash_max_bytes" in raw:
+        cfg.hash_max_bytes = int(raw["hash_max_bytes"])
+        if cfg.hash_max_bytes < 1:
+            raise ValueError("hash_max_bytes は 1 以上である")
 
     logger.info("設定ファイルを読み込んだ: %s", config_path)
     return cfg
+
+
+def _as_bool(value: object, field_name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"{field_name} は真偽値であること（got {type(value).__name__}）")
 
 
 def example_config_text() -> str:
@@ -115,6 +127,9 @@ include_thumb = false
 
 # metadata.json を保存する
 save_metadata = true
+
+# このバイト数を超えるファイルはダウンロード時 sha256 を省略する（未設定なら全件）
+# hash_max_bytes = 104857600
 """
 
 
@@ -130,8 +145,11 @@ def write_example_config(path: Path | None = None, *, force: bool = False) -> Pa
 
 def _resolve_path(value: str, base_dir: Path) -> Path:
     _reject_control_chars(value)
-    # UNC は //server/share 形式を受け付け、Windows でも Path が扱える
-    normalized = value.replace("/", "\\") if value.startswith("//") else value
+    # UNC の //server/share は Windows のみバックスラッシュへ正規化する
+    if sys.platform == "win32" and value.startswith("//"):
+        normalized = value.replace("/", "\\")
+    else:
+        normalized = value
     path = Path(normalized).expanduser()
     if not path.is_absolute():
         path = (base_dir / path).resolve()

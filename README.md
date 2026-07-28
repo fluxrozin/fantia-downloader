@@ -14,6 +14,8 @@ Fantia のファンクラブ投稿画像を一括ダウンロードする Python
 
 ```bash
 uv sync
+# ブラウザから Cookie を読む場合
+uv sync --extra browser
 ```
 
 ## 認証情報の渡し方
@@ -31,11 +33,11 @@ uv sync
 
 ### ブラウザから取得（推奨）
 
-ログイン済みのブラウザから直接 `_session_id` を読む。
+ログイン済みのブラウザから直接 `_session_id` を読む（`uv sync --extra browser` が必要）。
 
 ```bash
-uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser chrome
 uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser firefox
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser chrome
 uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser "chrome:Profile 1"
 ```
 
@@ -44,9 +46,9 @@ uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser
 注意:
 
 - 対象ブラウザで [Fantia](https://fantia.jp) にログイン済みであること
-- Windows の Chrome / Edge 系は App-Bound 暗号化のため、初回は CDP フォールバック（プロファイル一時コピー）を使う。**対象ブラウザを完全終了**してから実行すること（起動中は Cookie DB をコピーできない）
+- Windows の Chrome / Edge 系は App-Bound 暗号化のため Cookie を直接読めないことが多い。**firefox** または `cookies.txt` を使うこと
 - Firefox は比較的取りやすく、ブラウザ起動中でも取得できることが多い
-- プロファイル指定（`BROWSER:PROFILE`）は Chromium 系のみ対応である
+- プロファイル指定（`BROWSER:PROFILE`）は Chromium 系のみ対応である（`/` や `..` は拒否する）
 
 失敗する場合は、次の「ファイルの用意」で cookies.txt を渡すこと。
 
@@ -173,35 +175,49 @@ uv run fantia-downloader post 67890
 | `--interval`             | リクエスト間隔秒（default: 設定または 0.5）                                  |
 | `--max-pages`            | 一覧ページ上限（default: 設定または 500）                                    |
 | `--dry-run`              | 取得計画のみ表示                                                             |
+| `--verify`               | DB 上の完了ファイルの size/sha256 を検証（ダウンロードなし）                 |
 | `--include-thumb`        | 投稿サムネイルも保存する                                                     |
 | `--no-metadata`          | `metadata.json` を書かない                                                   |
 | `-v/--verbose`           | デバッグログ                                                                 |
+
+サブコマンド:
+
+```bash
+uv run fantia-downloader migrate -o downloads --dry-run
+uv run fantia-downloader migrate -o downloads
+uv run fantia-downloader migrate -o downloads --hash   # 移行時に sha256 も計算
+uv run fantia-downloader --verify -o downloads
+```
 
 ## 保存先の例
 
 ```text
 downloads/
-  {fanclub_id}_{fanclub_name}/
-    {post_id}_{post_title}/
-      metadata.json
+  fantia-archive.sqlite
+  fanclub_{fanclub_id}/
+    post_{post_id}/
+      metadata.json          # media に local_filename / relative_path を含む
       {content_id}_{photo_id}.jpg
 ```
 
-既存ファイルはスキップする（簡易差分）。`.part` へ書いたあと atomic rename する。
+差分判定は SQLite 索引（`fantia-archive.sqlite`）と実ファイルの存在・サイズで行う。タイトル変更でもパスは変わらない。手動でファイルを消した場合は再ダウンロードする。`.part` へ書いたあと atomic rename する。`metadata.json` の各 media には、ソース URL（クエリ除去）に加えて実際の保存名 `local_filename` と `relative_path` を記録する。
+
+旧レイアウト `{fanclub_id}_{name}/{post_id}_{title}/` がある場合は `migrate` で移行すること。
 
 ## 仕組みの概要
 
 公開ドキュメント化されたファンクラブ一括取得 API は確認できておらず、既存ツールと同様に投稿一覧 HTML と Web 内部 API を組み合わせている。
 
 1. 上記の優先順位で `_session_id` を解決する
-2. トップページから CSRF を取得してセッションを確認する
-3. `/fanclubs/{id}/posts?page=N` の HTML から投稿 ID を収集する（最大ページ・重複集合で終了）
+2. トップページから CSRF を取得し、`/api/v1/me` でログインを確認する
+3. `/fanclubs/{id}/posts?page=N` の HTML から投稿カード内の投稿 ID を収集する（最大ページ・重複集合で終了）
 4. `/api/v1/posts/{id}` から `post_contents` を取得する（CSRF は再利用。403 時のみ再取得して 1 回再試行）
-5. 写真ギャラリー・ブログ内画像・ファイル添付（動画含む）を保存する
-6. `visible_status` は `visible` / 既知の権限不足 / 未知 に分けて記録する
+5. 写真ギャラリー・ブログ内画像・ファイル添付（動画含む）を安定IDパスへ保存し、DB にメタ／sha256 を記録する
+6. `visible_status` は `visible` / 既知の権限不足 / 未知（欠落含む）に分けて記録する
 
 ## 注意
 
+- **非公式の自動化ツールである。** Fantia の利用規約で許可されていない可能性がある。アカウント制限・BAN などのリスクを理解したうえで、自己責任で使うこと
 - 非公開の Web 内部 API を利用している。仕様変更で動作しなくなる可能性がある
 - 利用規約・著作権を守ること。再配布は行わないこと
 - サーバー負荷を避けるため、間隔と同時接続数を極端に上げないこと

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
-import re
 import time
+from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
+from http.cookiejar import Cookie
 from pathlib import Path
 from threading import Lock
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -17,20 +21,25 @@ from fantia_downloader.errors import (
     CsrfError,
     PermanentDownloadError,
     RetryableDownloadError,
+    StructureError,
 )
+from fantia_downloader.util import redact_url
 
 logger = logging.getLogger(__name__)
 
 ROOT = "https://fantia.jp"
-DEFAULT_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
+DEFAULT_USER_AGENT = "fantia-downloader/0.1 (+https://github.com/fluxrozin/fantia-downloader)"
+_REJECTED_MEDIA_CONTENT_TYPES = frozenset(
+    {
+        "text/html",
+        "application/json",
+        "application/problem+json",
+        "text/json",
+    }
 )
-_CSRF_RE = re.compile(
-    r'<meta\s+name=["\']csrf-token["\']\s+content=["\']([^"\']+)["\']',
-    re.IGNORECASE,
-)
+_ALLOWED_MEDIA_HOST_SUFFIXES = (".fantia.jp",)
+_ALLOWED_MEDIA_HOSTS = frozenset({"fantia.jp"})
+_SIGNIN_MARKERS = ("/sessions/signin", "/signin", "/login")
 
 
 class FantiaClient:
@@ -49,15 +58,20 @@ class FantiaClient:
         download_timeout: float = 600.0,
         max_retries: int = 3,
     ) -> None:
+        if request_interval < 0:
+            raise ValueError("request_interval は 0 以上である")
+        if max_retries < 1:
+            raise ValueError("max_retries は 1 以上である")
         self._request_interval = request_interval
         self._last_request_at = 0.0
+        self._blocked_until = 0.0
         self._csrf_token: str | None = None
         self._max_retries = max_retries
         self._download_timeout = download_timeout
         self._lock = Lock()
         self._client = httpx.Client(
             base_url=ROOT,
-            cookies={"_session_id": session_id},
+            cookies=create_fantia_cookies(session_id),
             headers={
                 "User-Agent": user_agent,
                 "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
@@ -80,12 +94,16 @@ class FantiaClient:
         return self._csrf_token
 
     def ensure_session(self) -> None:
-        """トップページから CSRF を取り、セッションが使えることを確認する。"""
+        """CSRF を取得し、/api/v1/me でログイン状態を確認する。"""
         self.refresh_csrf()
-        logger.info("セッション確認に成功した（CSRF 取得済み）")
+        data = self.get_json("/api/v1/me")
+        if not is_authenticated_me_response(data):
+            raise AuthenticationError("Fantiaへのログインを確認できなかった")
+        logger.info("セッション確認に成功した（ログイン確認済み）")
 
     def refresh_csrf(self) -> str:
         """トップページから CSRF を取り直す。"""
+        self._csrf_token = None
         self.get_html("/")
         if not self._csrf_token:
             raise CsrfError("csrf-token を HTML から抽出できなかった")
@@ -119,34 +137,87 @@ class FantiaClient:
             raise ValueError(f"投稿 {post_id} の応答に post が無い")
         return post
 
-    def download_to_file(self, url: str, dest: Path) -> dict[str, str]:
+    def probe_media_headers(self, url: str) -> dict[str, str] | None:
+        """可能なら HEAD でメディアメタを取得する。失敗時は None。"""
+        validate_media_url(url)
+        self._begin_request()
+        try:
+            response = self._client.request(
+                "HEAD",
+                url,
+                headers={
+                    "Accept": "*/*",
+                    "Referer": f"{ROOT}/",
+                },
+                timeout=self._download_timeout,
+                follow_redirects=True,
+            )
+        except httpx.TransportError as exc:
+            logger.debug("HEAD 失敗: %s (%s)", redact_url(url), exc)
+            return None
+        if response.status_code >= 400:
+            logger.debug("HEAD HTTP %s: %s", response.status_code, redact_url(url))
+            return None
+        return _extract_media_headers(response)
+
+    def download_to_file(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        compute_sha256: bool = True,
+        hash_max_bytes: int | None = None,
+    ) -> dict[str, str]:
         """メディアをストリーミングで dest に保存する。
 
         応答ボディはメモリに載せない。リクエスト開始間隔だけロックで制御する。
+        Content-Type / 最終 URL は書き込み前に検証する。
+        条件付きヘッダで 304 のときは not_modified=1 を返す。
         """
+        validate_media_url(url)
         last_error: Exception | None = None
         for attempt in range(1, self._max_retries + 1):
             wait_before_retry: float | None = None
             self._begin_request()
             try:
+                req_headers = {
+                    "Accept": "*/*",
+                    "Referer": f"{ROOT}/",
+                }
+                if etag:
+                    req_headers["If-None-Match"] = etag
+                if last_modified:
+                    req_headers["If-Modified-Since"] = last_modified
+
                 with self._client.stream(
                     "GET",
                     url,
-                    headers={
-                        "Accept": "*/*",
-                        "Referer": f"{ROOT}/",
-                    },
+                    headers=req_headers,
                     timeout=self._download_timeout,
                     follow_redirects=True,
                 ) as response:
                     status = response.status_code
+                    safe_url = redact_url(str(response.url) if response.url else url)
+                    if status == 304:
+                        response.read()
+                        return {
+                            "not_modified": "1",
+                            "content-type": "",
+                            "content-length": "",
+                            "etag": etag or "",
+                            "last-modified": last_modified or "",
+                            "sha256": "",
+                            "written": "0",
+                        }
                     if status == 401:
-                        raise AuthenticationError(f"認証失敗 (401): {url}")
+                        raise AuthenticationError(f"認証失敗 (401): {safe_url}")
                     if status == 403:
-                        raise AuthenticationError(f"アクセス拒否 (403): {url}")
+                        raise AuthenticationError(f"アクセス拒否 (403): {safe_url}")
                     if status == 404:
                         raise PermanentDownloadError(
-                            f"リソースが見つからない (404): {url}"
+                            f"リソースが見つからない (404): {safe_url}"
                         )
                     if status == 429 or status >= 500:
                         retry_after = _parse_retry_after(response)
@@ -155,9 +226,10 @@ class FantiaClient:
                             if retry_after is not None
                             else min(2 ** (attempt - 1), 30)
                         )
-                        # エラーボディを消費して接続を返す
+                        if status == 429:
+                            self._set_blocked_until(wait_before_retry)
                         response.read()
-                        last_error = RetryableDownloadError(f"HTTP {status}: {url}")
+                        last_error = RetryableDownloadError(f"HTTP {status}: {safe_url}")
                         logger.warning(
                             "一時エラー %s (attempt %s/%s)。%.1f 秒待機する",
                             status,
@@ -167,23 +239,35 @@ class FantiaClient:
                         )
                     elif status >= 400:
                         response.read()
-                        raise PermanentDownloadError(f"HTTP {status}: {url}")
+                        raise PermanentDownloadError(f"HTTP {status}: {safe_url}")
                     else:
-                        headers = {
-                            "content-type": response.headers.get("content-type", ""),
-                            "content-length": response.headers.get(
-                                "content-length", ""
-                            ),
-                        }
+                        _assert_media_response(response, url)
+                        headers = _extract_media_headers(response)
+                        digest = hashlib.sha256() if compute_sha256 else None
                         written = 0
+                        hashing = compute_sha256
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         with dest.open("wb") as fh:
                             for chunk in response.iter_bytes(chunk_size=256 * 1024):
                                 if chunk:
                                     fh.write(chunk)
                                     written += len(chunk)
+                                    if hashing and digest is not None:
+                                        if (
+                                            hash_max_bytes is not None
+                                            and written > hash_max_bytes
+                                        ):
+                                            hashing = False
+                                            digest = None
+                                        else:
+                                            digest.update(chunk)
                             fh.flush()
                             os.fsync(fh.fileno())
+
+                        if written == 0:
+                            raise PermanentDownloadError(
+                                f"空の応答を拒否した: {safe_url}"
+                            )
 
                         content_length = headers.get("content-length") or ""
                         if content_length.isdigit():
@@ -192,6 +276,11 @@ class FantiaClient:
                                 raise RetryableDownloadError(
                                     f"サイズ不一致: expected={expected} actual={written}"
                                 )
+                        headers["written"] = str(written)
+                        headers["sha256"] = (
+                            digest.hexdigest() if digest is not None else ""
+                        )
+                        headers["not_modified"] = "0"
                         return headers
             except (PermanentDownloadError, AuthenticationError):
                 raise
@@ -216,6 +305,12 @@ class FantiaClient:
         with self._lock:
             self._throttle()
             self._mark_request()
+
+    def _set_blocked_until(self, wait_seconds: float) -> None:
+        deadline = time.monotonic() + max(0.0, wait_seconds)
+        with self._lock:
+            if deadline > self._blocked_until:
+                self._blocked_until = deadline
 
     def _get_json_with_csrf_retry(self, path: str) -> dict[str, Any]:
         if not self._csrf_token:
@@ -242,6 +337,11 @@ class FantiaClient:
                 )
 
         self._raise_for_status(response, path)
+        content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+        if content_type and "json" not in content_type:
+            raise StructureError(
+                f"JSON 以外の Content-Type を受け取った: {path} ({content_type})"
+            )
         data = response.json()
         if not isinstance(data, dict):
             raise ValueError(f"予期しない JSON 応答: {path}")
@@ -305,16 +405,17 @@ class FantiaClient:
                 else:
                     self._mark_request()
                     status = response.status_code
+                    safe_url = redact_url(str(url))
 
                     if status == 401:
-                        raise AuthenticationError(f"認証失敗 (401): {url}")
+                        raise AuthenticationError(f"認証失敗 (401): {safe_url}")
                     if status == 403 and treat_403_as_soft:
                         return response
                     if status == 403:
-                        raise AuthenticationError(f"アクセス拒否 (403): {url}")
+                        raise AuthenticationError(f"アクセス拒否 (403): {safe_url}")
                     if status == 404:
                         raise PermanentDownloadError(
-                            f"リソースが見つからない (404): {url}"
+                            f"リソースが見つからない (404): {safe_url}"
                         )
                     if status == 429 or status >= 500:
                         retry_after = _parse_retry_after(response)
@@ -323,17 +424,21 @@ class FantiaClient:
                             if retry_after is not None
                             else min(2 ** (attempt - 1), 30)
                         )
+                        if status == 429:
+                            deadline = time.monotonic() + wait_before_retry
+                            if deadline > self._blocked_until:
+                                self._blocked_until = deadline
                         logger.warning(
                             "一時エラー %s (attempt %s/%s)。%.1f 秒待機する: %s",
                             status,
                             attempt,
                             self._max_retries,
                             wait_before_retry,
-                            url,
+                            safe_url,
                         )
-                        last_error = RetryableDownloadError(f"HTTP {status}: {url}")
+                        last_error = RetryableDownloadError(f"HTTP {status}: {safe_url}")
                     elif status >= 400:
-                        raise PermanentDownloadError(f"HTTP {status}: {url}")
+                        raise PermanentDownloadError(f"HTTP {status}: {safe_url}")
                     else:
                         return response
 
@@ -346,19 +451,24 @@ class FantiaClient:
 
     def _raise_for_status(self, response: httpx.Response, url: str) -> None:
         status = response.status_code
+        safe_url = redact_url(str(url))
         if status == 401:
-            raise AuthenticationError(f"認証失敗 (401): {url}")
+            raise AuthenticationError(f"認証失敗 (401): {safe_url}")
         if status == 403:
-            raise AuthenticationError(f"アクセス拒否 (403): {url}")
+            raise AuthenticationError(f"アクセス拒否 (403): {safe_url}")
         if status == 404:
-            raise PermanentDownloadError(f"リソースが見つからない (404): {url}")
+            raise PermanentDownloadError(f"リソースが見つからない (404): {safe_url}")
         if status == 429 or status >= 500:
-            raise RetryableDownloadError(f"HTTP {status}: {url}")
+            raise RetryableDownloadError(f"HTTP {status}: {safe_url}")
         if status >= 400:
-            raise PermanentDownloadError(f"HTTP {status}: {url}")
+            raise PermanentDownloadError(f"HTTP {status}: {safe_url}")
 
     def _throttle(self) -> None:
-        elapsed = time.monotonic() - self._last_request_at
+        now = time.monotonic()
+        if self._blocked_until > now:
+            time.sleep(self._blocked_until - now)
+            now = time.monotonic()
+        elapsed = now - self._last_request_at
         wait = self._request_interval - elapsed
         if wait > 0:
             time.sleep(wait)
@@ -367,10 +477,116 @@ class FantiaClient:
         self._last_request_at = time.monotonic()
 
     def _update_csrf(self, html: str) -> None:
-        match = _CSRF_RE.search(html)
-        if match:
-            self._csrf_token = match.group(1)
+        token = extract_csrf_token(html)
+        if token:
+            self._csrf_token = token
             logger.debug("CSRF トークンを更新した")
+
+
+def create_fantia_cookies(session_id: str) -> httpx.Cookies:
+    """`.fantia.jp` + Secure 付きで _session_id を登録する。"""
+    cookies = httpx.Cookies()
+    cookies.jar.set_cookie(
+        Cookie(
+            version=0,
+            name="_session_id",
+            value=session_id,
+            port=None,
+            port_specified=False,
+            domain=".fantia.jp",
+            domain_specified=True,
+            domain_initial_dot=True,
+            path="/",
+            path_specified=True,
+            secure=True,
+            expires=None,
+            discard=True,
+            comment=None,
+            comment_url=None,
+            rest={"HttpOnly": None},
+            rfc2109=False,
+        )
+    )
+    return cookies
+
+
+def validate_media_url(url: str) -> None:
+    """ダウンロード URL のスキームとホストを検証する。"""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        raise PermanentDownloadError(f"HTTPS以外のURLを拒否した: {redact_url(url)}")
+
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise PermanentDownloadError("ホスト名のないURLを拒否した")
+
+    if host in _ALLOWED_MEDIA_HOSTS or host.endswith(_ALLOWED_MEDIA_HOST_SUFFIXES):
+        return
+
+    logger.debug("Fantia 外ホストへのメディア取得を許可する: %s", host)
+
+
+def is_authenticated_me_response(data: dict[str, Any]) -> bool:
+    """`/api/v1/me` 応答がログイン済みを示すか判定する。"""
+    for key in ("current_user", "user", "me"):
+        user = data.get(key)
+        if isinstance(user, dict) and user.get("id") is not None:
+            return True
+    if data.get("id") is not None and any(
+        data.get(k) for k in ("name", "email", "login_name", "display_name")
+    ):
+        return True
+    return False
+
+
+def extract_csrf_token(html: str) -> str | None:
+    """HTML から csrf-token meta を属性順に依存せず抽出する。"""
+    parser = _CsrfMetaParser()
+    try:
+        parser.feed(html)
+    except Exception:  # noqa: BLE001
+        return parser.token
+    return parser.token
+
+
+class _CsrfMetaParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.token: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.token is not None or tag.lower() != "meta":
+            return
+        mapping = {k.lower(): (v or "") for k, v in attrs if k}
+        if mapping.get("name", "").lower() != "csrf-token":
+            return
+        content = mapping.get("content", "").strip()
+        if content:
+            self.token = content
+
+
+def _extract_media_headers(response: httpx.Response) -> dict[str, str]:
+    return {
+        "content-type": response.headers.get("content-type", ""),
+        "content-length": response.headers.get("content-length", ""),
+        "etag": response.headers.get("etag", ""),
+        "last-modified": response.headers.get("last-modified", ""),
+    }
+
+
+def _assert_media_response(response: httpx.Response, request_url: str) -> None:
+    final_url = str(response.url) if response.url else request_url
+    lowered = final_url.lower()
+    if any(marker in lowered for marker in _SIGNIN_MARKERS):
+        raise AuthenticationError(
+            f"メディアの代わりにログイン画面へリダイレクトされた: {redact_url(final_url)}"
+        )
+
+    content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type in _REJECTED_MEDIA_CONTENT_TYPES:
+        raise AuthenticationError(
+            f"メディアの代わりに {content_type} が返された: {redact_url(final_url)}"
+        )
 
 
 def _parse_retry_after(response: httpx.Response) -> float | None:
@@ -380,4 +596,12 @@ def _parse_retry_after(response: httpx.Response) -> float | None:
     try:
         return max(0.0, float(raw))
     except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError, OverflowError):
         return None
+    if dt.tzinfo is None:
+        return None
+    delay = dt.timestamp() - time.time()
+    return max(0.0, delay)
