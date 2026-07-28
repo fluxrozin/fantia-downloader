@@ -189,7 +189,7 @@ class PostDownloader:
 
         post_dir.mkdir(parents=True, exist_ok=True)
         if self._save_metadata:
-            self._write_metadata(post_dir, info, post)
+            self._write_metadata(post_dir, info, post, planned_paths)
 
         if not info.media:
             logger.info("投稿 %s にダウンロード可能なメディアが無い", post_id)
@@ -327,11 +327,14 @@ class PostDownloader:
         post_dir: Path,
         info: PostInfo,
         raw_post: dict,
+        planned: list[tuple[tuple[MediaFile, Path], bool]],
     ) -> None:
         media_payload = []
-        for m in info.media:
-            item = asdict(m)
-            item["url"] = redact_url(m.url)
+        for (media, dest), _exists in planned:
+            item = asdict(media)
+            item["url"] = redact_url(media.url)
+            item["local_filename"] = dest.name
+            item["relative_path"] = relative_to_output(self._output_dir, dest)
             media_payload.append(item)
         payload = {
             "post_id": info.post_id,

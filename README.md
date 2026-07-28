@@ -196,11 +196,11 @@ downloads/
   fantia-archive.sqlite
   fanclub_{fanclub_id}/
     post_{post_id}/
-      metadata.json
+      metadata.json          # media に local_filename / relative_path を含む
       {content_id}_{photo_id}.jpg
 ```
 
-差分判定は SQLite 索引（`fantia-archive.sqlite`）と実ファイルの存在・サイズで行う。タイトル変更でもパスは変わらない。手動でファイルを消した場合は再ダウンロードする。`.part` へ書いたあと atomic rename する。
+差分判定は SQLite 索引（`fantia-archive.sqlite`）と実ファイルの存在・サイズで行う。タイトル変更でもパスは変わらない。手動でファイルを消した場合は再ダウンロードする。`.part` へ書いたあと atomic rename する。`metadata.json` の各 media には、ソース URL（クエリ除去）に加えて実際の保存名 `local_filename` と `relative_path` を記録する。
 
 旧レイアウト `{fanclub_id}_{name}/{post_id}_{title}/` がある場合は `migrate` で移行すること。
 

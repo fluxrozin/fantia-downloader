@@ -334,3 +334,42 @@ def test_cli_migrate_dry_run(tmp_path: Path) -> None:
     legacy_post.mkdir(parents=True)
     (legacy_post / "10_1.jpg").write_bytes(b"x")
     assert main(["migrate", "-o", str(tmp_path), "--dry-run"]) == 0
+
+
+def test_metadata_includes_local_filename(tmp_path: Path) -> None:
+    import json
+
+    post_dir = stable_post_dir(tmp_path, "10", "20")
+    post_dir.mkdir(parents=True)
+    info = PostInfo(
+        post_id="20",
+        title="t",
+        posted_at="",
+        fanclub_id="10",
+        fanclub_name="club",
+        media=[
+            MediaFile(
+                "99",
+                "https://fantia.jp/uploads/photo/original/abc123.jpg?sig=1",
+                "100",
+                "photo_gallery",
+            ),
+        ],
+    )
+    with ArchiveDb(tmp_path) as db:
+        downloader = PostDownloader(
+            client=None,  # type: ignore[arg-type]
+            output_dir=tmp_path,
+            archive_db=db,
+            dry_run=True,
+            check_remote_meta=False,
+        )
+        planned = downloader._plan_media(info, post_dir)
+        downloader._write_metadata(post_dir, info, {"id": 20}, planned)
+
+    payload = json.loads((post_dir / "metadata.json").read_text(encoding="utf-8"))
+    media = payload["media"][0]
+    assert media["local_filename"] == "100_99.jpg"
+    assert media["relative_path"] == "fanclub_10/post_20/100_99.jpg"
+    assert media["url"] == "https://fantia.jp/uploads/photo/original/abc123.jpg"
+    assert "sig=" not in media["url"]
