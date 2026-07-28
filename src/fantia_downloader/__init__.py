@@ -1,2 +1,3 @@
-def hello() -> str:
-    return "Hello from fantia-downloader!"
+"""Fantia 投稿画像の一括ダウンロードツール。"""
+
+__version__ = "0.1.0"

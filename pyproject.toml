@@ -1,13 +1,25 @@
 [project]
 name = "fantia-downloader"
 version = "0.1.0"
-description = "Add your description here"
+description = "Fantia のファンクラブ投稿画像を一括ダウンロードする CLI"
 readme = "README.md"
 authors = [
     { name = "fluxrozin", email = "fluxrozin@gmail.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "httpx>=0.28.0",
+    "rookiepy>=0.5.6",
+    "websocket-client>=1.9.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+fantia-downloader = "fantia_downloader.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.11.32,<0.12.0"]
