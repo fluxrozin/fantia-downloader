@@ -11,6 +11,7 @@ class VisibilityKind(StrEnum):
 
     VISIBLE = "visible"
     LOCKED = "locked"
+    EXPIRED = "expired"
     UNKNOWN = "unknown"
 
 
@@ -24,6 +25,9 @@ KNOWN_LOCKED_STATUSES = frozenset(
         "plan_only",
     }
 )
+
+# 閲覧期限切れ。権限不足とは別に数える
+KNOWN_EXPIRED_STATUSES = frozenset({"expired"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,11 +43,31 @@ class MediaFile:
 
 @dataclass(frozen=True, slots=True)
 class SkippedContent:
-    """スキップした post_content。"""
+    """スキップした post_content。
+
+    category / title / text は contents 側の復元に使う。
+    metadata.json の skipped_contents には content_id / status / kind だけを書く。
+    """
 
     content_id: str
     status: str
     kind: VisibilityKind
+    category: str = ""
+    title: str = ""
+    text: str = ""
+
+
+@dataclass(slots=True)
+class PostContent:
+    """投稿内の 1 コンテンツ。ファイルは media にぶら下がる。"""
+
+    content_id: str
+    category: str
+    title: str
+    visible_status: str
+    kind: VisibilityKind
+    text: str = ""
+    media: list[MediaFile] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -57,10 +81,15 @@ class PostInfo:
     fanclub_name: str
     media: list[MediaFile] = field(default_factory=list)
     skipped_contents: list[SkippedContent] = field(default_factory=list)
+    contents: list[PostContent] = field(default_factory=list)
 
     @property
     def locked_count(self) -> int:
         return sum(1 for s in self.skipped_contents if s.kind == VisibilityKind.LOCKED)
+
+    @property
+    def expired_count(self) -> int:
+        return sum(1 for s in self.skipped_contents if s.kind == VisibilityKind.EXPIRED)
 
     @property
     def unknown_visibility_count(self) -> int:

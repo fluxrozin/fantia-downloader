@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -215,42 +216,38 @@ def _migrate_post(
         posted_at=posted_at,
     )
 
-    media_list = list(meta.get("media") or []) if meta else []
+    media_rows = _media_rows(meta) if meta else []
     indexed_keys: set[tuple[str, str]] = set()
-    if media_list:
-        for item in media_list:
-            if not isinstance(item, dict):
-                continue
-            content_id = str(item.get("content_id") or "")
-            file_id = str(item.get("file_id") or content_id)
-            category = str(item.get("content_category") or "unknown")
-            url = str(item.get("url") or "")
-            # ファイル名を推定
-            filename = _guess_filename(dest_post_dir, content_id, file_id, url)
-            if filename is None:
-                continue
-            path = dest_post_dir / filename
-            ensure_within_root(output_dir, path)
-            if not path.is_file() or path.stat().st_size <= 0:
-                continue
-            sha256 = _hash_file(path) if compute_hash else None
-            db.upsert_media_ok(
-                post_id=post_id,
-                content_id=content_id,
-                file_id=file_id,
-                category=category,
-                relative_path=relative_to_output(output_dir, path),
-                source_url=url or None,
-                content_length=path.stat().st_size,
-                etag=None,
-                last_modified=None,
-                sha256=sha256,
-            )
-            indexed_keys.add((content_id, file_id))
-            stats.media_indexed += 1
-            item["local_filename"] = filename
-            item["relative_path"] = relative_to_output(output_dir, path)
-            item["url"] = url.split("?", 1)[0] if url else url
+    for item in media_rows:
+        content_id = str(item.get("content_id") or "")
+        file_id = str(item.get("file_id") or content_id)
+        category = str(item.get("content_category") or "unknown")
+        url = str(item.get("url") or "")
+        filename = _guess_filename(dest_post_dir, content_id, file_id, url)
+        if filename is None:
+            continue
+        path = dest_post_dir / filename
+        ensure_within_root(output_dir, path)
+        if not path.is_file() or path.stat().st_size <= 0:
+            continue
+        sha256 = _hash_file(path) if compute_hash else None
+        db.upsert_media_ok(
+            post_id=post_id,
+            content_id=content_id,
+            file_id=file_id,
+            category=category,
+            relative_path=relative_to_output(output_dir, path),
+            source_url=url or None,
+            content_length=path.stat().st_size,
+            etag=None,
+            last_modified=None,
+            sha256=sha256,
+        )
+        indexed_keys.add((content_id, file_id))
+        stats.media_indexed += 1
+        item["local_filename"] = filename
+        item["relative_path"] = relative_to_output(output_dir, path)
+        item["url"] = url.split("?", 1)[0] if url else url
 
     # metadata が無い／不足する場合はファイル名から索引
     for path in dest_post_dir.iterdir():
@@ -279,25 +276,25 @@ def _migrate_post(
             sha256=sha256,
         )
         stats.media_indexed += 1
-        if meta is not None:
-            media_list.append(
-                {
-                    "content_id": content_id,
-                    "file_id": file_id,
-                    "content_category": "unknown",
-                    "url": "",
-                    "local_filename": path.name,
-                    "relative_path": rel,
-                }
-            )
+        media_rows.append(
+            {
+                "content_id": content_id,
+                "file_id": file_id,
+                "content_category": "unknown",
+                "url": "",
+                "local_filename": path.name,
+                "relative_path": rel,
+            }
+        )
 
-    # metadata.json の relative_path を新レイアウトに合わせて再構築する
+    # metadata.json をコンテンツ単位へ再構築し、パスを新レイアウトに合わせる
     if meta is not None:
         meta["fanclub_id"] = fanclub_id
         meta["fanclub_name"] = fanclub_name
         meta["post_id"] = post_id
         meta["title"] = title
-        meta["media"] = media_list
+        meta["contents"] = _assemble_contents(media_rows, meta)
+        meta.pop("media", None)
         _write_metadata(dest_post_dir, meta)
 
     if moved:
@@ -314,6 +311,173 @@ def _write_metadata(post_dir: Path, payload: dict) -> None:
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+def _media_rows(meta: dict) -> list[dict]:
+    """contents と旧 media 配列を、索引用のフラットなファイル行にする。"""
+    rows: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(row: dict) -> None:
+        content_id = str(row.get("content_id") or "")
+        file_id = str(row.get("file_id") or content_id)
+        key = (content_id, file_id)
+        if key in seen:
+            return
+        seen.add(key)
+        copied = dict(row)
+        copied["content_id"] = content_id
+        copied["file_id"] = file_id
+        rows.append(copied)
+
+    contents = meta.get("contents")
+    if isinstance(contents, list):
+        for content in contents:
+            if not isinstance(content, dict):
+                continue
+            content_id = str(content.get("content_id") or "")
+            category = str(content.get("category") or "")
+            for item in content.get("files") or []:
+                if not isinstance(item, dict):
+                    continue
+                row = dict(item)
+                row["content_id"] = content_id
+                row["content_category"] = category or row.get("content_category") or "unknown"
+                add(row)
+    for item in meta.get("media") or []:
+        if isinstance(item, dict):
+            add(item)
+    return rows
+
+
+def _assemble_contents(rows: list[dict], meta: dict) -> list[dict]:
+    """ファイル行をコンテンツへまとめ、既存の本文を残す。"""
+    prior: dict[str, dict] = {}
+    order: list[str] = []
+    contents = meta.get("contents")
+    if isinstance(contents, list):
+        for content in contents:
+            if not isinstance(content, dict):
+                continue
+            content_id = str(content.get("content_id") or "")
+            if not content_id or content_id in prior:
+                continue
+            prior[content_id] = content
+            order.append(content_id)
+
+    grouped: dict[str, list[dict]] = {}
+    categories: dict[str, str] = {}
+    for row in rows:
+        content_id = str(row.get("content_id") or "")
+        grouped.setdefault(content_id, []).append(row)
+        if content_id not in order:
+            order.append(content_id)
+        categories.setdefault(
+            content_id,
+            str(row.get("content_category") or ""),
+        )
+
+    skipped: dict[str, dict] = {}
+    for item in meta.get("skipped_contents") or []:
+        if not isinstance(item, dict):
+            continue
+        content_id = str(item.get("content_id") or "")
+        if content_id:
+            skipped[content_id] = item
+
+    assembled: list[dict] = []
+    for content_id in order:
+        assembled.append(
+            _content_entry(
+                content_id,
+                grouped.get(content_id, []),
+                prior.get(content_id),
+                skipped.get(content_id),
+                categories.get(content_id, ""),
+            )
+        )
+    return assembled
+
+
+def _content_entry(
+    content_id: str,
+    rows: list[dict],
+    prior: dict | None,
+    skipped: dict | None,
+    fallback_category: str,
+) -> dict:
+    category = ""
+    title = ""
+    visible_status = ""
+    kind = ""
+    if prior is not None:
+        category = str(prior.get("category") or "")
+        title = str(prior.get("title") or "")
+        visible_status = str(prior.get("visible_status") or "")
+        kind = str(prior.get("kind") or "")
+    if not category:
+        category = fallback_category or "unknown"
+    if not kind:
+        if skipped is not None:
+            kind = str(skipped.get("kind") or "unknown")
+            if not visible_status:
+                status = str(skipped.get("status") or "")
+                visible_status = "" if status == "(empty)" else status
+        elif rows and all(
+            str(row.get("availability") or "") == "local_only" for row in rows
+        ):
+            kind = "retained"
+        else:
+            kind = "visible"
+    entry = {
+        "content_id": content_id,
+        "category": category,
+        "title": title,
+        "visible_status": visible_status,
+        "kind": kind,
+        "files": _dedupe_files(_file_from_row(row) for row in rows),
+    }
+    if prior is not None:
+        text = prior.get("text")
+        if isinstance(text, str) and text.strip():
+            entry["text"] = text
+            source = prior.get("text_source")
+            entry["text_source"] = source if source in {"current", "retained"} else "retained"
+    return entry
+
+
+def _file_from_row(row: dict) -> dict:
+    item = {
+        "file_id": str(row.get("file_id") or row.get("content_id") or ""),
+        "url": str(row.get("url") or ""),
+    }
+    hint = row.get("filename_hint")
+    if isinstance(hint, str) and hint:
+        item["filename_hint"] = hint
+    local_filename = str(row.get("local_filename") or "")
+    relative_path = str(row.get("relative_path") or "")
+    if local_filename:
+        item["local_filename"] = local_filename
+    if relative_path:
+        item["relative_path"] = relative_path
+    item["availability"] = str(row.get("availability") or "current")
+    return item
+
+
+def _dedupe_files(files: Iterable[dict]) -> list[dict]:
+    by_id: dict[str, dict] = {}
+    order: list[str] = []
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        file_id = str(item.get("file_id") or "")
+        if file_id not in by_id:
+            order.append(file_id)
+            by_id[file_id] = item
+            continue
+        if item.get("relative_path") and not by_id[file_id].get("relative_path"):
+            by_id[file_id] = item
+    return [by_id[file_id] for file_id in order]
 
 
 def _parse_fanclub_dir(name: str) -> tuple[str, str] | None:

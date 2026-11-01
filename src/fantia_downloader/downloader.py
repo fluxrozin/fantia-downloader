@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 
@@ -26,7 +26,7 @@ from fantia_downloader.errors import (
     StructureError,
 )
 from fantia_downloader.extractor import extract_post_info
-from fantia_downloader.models import MediaFile, PostInfo
+from fantia_downloader.models import MediaFile, PostContent, PostInfo, VisibilityKind
 from fantia_downloader.util import (
     extension_from_url,
     is_fatal_io_error,
@@ -46,6 +46,7 @@ class DownloadStats:
     downloaded: int = 0
     skipped_existing: int = 0
     skipped_locked: int = 0
+    skipped_expired: int = 0
     unknown_visibility: int = 0
     failed: int = 0
     failed_permanent: int = 0
@@ -62,6 +63,7 @@ class DownloadPlan:
     media_new: int = 0
     media_existing: int = 0
     locked_contents: int = 0
+    expired_contents: int = 0
     unknown_visibility: int = 0
     post_failures: int = 0
     items: list[dict] = field(default_factory=list)
@@ -69,12 +71,14 @@ class DownloadPlan:
     def log_summary(self) -> None:
         logger.info(
             "取得計画: posts=%s media_total=%s media_new=%s media_existing=%s "
-            "権限不足スキップ=%s unknown_visibility=%s post_failures=%s",
+            "権限不足スキップ=%s 期限切れスキップ=%s unknown_visibility=%s "
+            "post_failures=%s",
             self.posts,
             self.media_total,
             self.media_new,
             self.media_existing,
             self.locked_contents,
+            self.expired_contents,
             self.unknown_visibility,
             self.post_failures,
         )
@@ -146,8 +150,10 @@ class PostDownloader:
         self.stats.posts += 1
         self.plan.posts += 1
         self.stats.skipped_locked += info.locked_count
+        self.stats.skipped_expired += info.expired_count
         self.stats.unknown_visibility += info.unknown_visibility_count
         self.plan.locked_contents += info.locked_count
+        self.plan.expired_contents += info.expired_count
         self.plan.unknown_visibility += info.unknown_visibility_count
 
         post_dir = self._post_dir(info)
@@ -163,18 +169,21 @@ class PostDownloader:
                 "new_count": sum(1 for _, exists in planned_paths if not exists),
                 "existing_count": sum(1 for _, exists in planned_paths if exists),
                 "locked": info.locked_count,
+                "expired": info.expired_count,
                 "unknown_visibility": info.unknown_visibility_count,
             }
         )
 
         if self._dry_run:
             logger.info(
-                "[dry-run] 投稿 %s: media=%s new=%s existing=%s locked=%s unknown=%s",
+                "[dry-run] 投稿 %s: media=%s new=%s existing=%s "
+                "locked=%s expired=%s unknown=%s",
                 info.post_id,
                 len(info.media),
                 sum(1 for _, exists in planned_paths if not exists),
                 sum(1 for _, exists in planned_paths if exists),
                 info.locked_count,
+                info.expired_count,
                 info.unknown_visibility_count,
             )
             return info
@@ -396,13 +405,127 @@ class PostDownloader:
         raw_post: dict,
         planned: list[tuple[tuple[MediaFile, Path], bool]],
     ) -> None:
-        media_payload = []
+        """metadata.json を書く。
+
+        contents はコンテンツ単位で、ファイルは files にぶら下げる。
+        今回 visible なファイルは availability=current、DB 上 ok かつ実ファイルが
+        ある過去取得分は local_only として同じコンテンツへ残す。
+        本文は今回の応答を current とし、権限喪失などで応答に本文が無いときは
+        直前の metadata.json から retained として引き継ぐ。
+        skipped_contents は今回 visible でなかったコンテンツの権限ログである。
+        """
+        priors = _load_prior_contents(post_dir)
+        planned_by_key = {
+            (media.content_id, media.file_id): (media, dest)
+            for (media, dest), _exists in planned
+        }
+        local_groups, local_categories = self._local_only_groups(
+            info.post_id,
+            set(planned_by_key),
+        )
+
+        entries: dict[str, dict] = {}
+        order: list[str] = []
+        emitted_files: set[tuple[str, str]] = set()
+
+        def add_entry(entry: dict) -> None:
+            content_id = entry["content_id"]
+            if content_id in entries:
+                return
+            entries[content_id] = entry
+            order.append(content_id)
+
+        for content in _visible_contents(info):
+            files: list[dict] = []
+            for media in content.media:
+                key = (media.content_id, media.file_id)
+                found = planned_by_key.get(key)
+                if found is None:
+                    continue
+                planned_media, dest = found
+                files.append(_current_file_payload(self._output_dir, planned_media, dest))
+                emitted_files.add(key)
+            files.extend(local_groups.pop(content.content_id, []))
+            entry = _content_payload(
+                content_id=content.content_id,
+                category=content.category,
+                title=content.title,
+                visible_status=content.visible_status,
+                kind=content.kind.value,
+                files=files,
+            )
+            _attach_text(entry, content.text, "current")
+            add_entry(entry)
+
         for (media, dest), _exists in planned:
-            item = asdict(media)
-            item["url"] = redact_url(media.url)
-            item["local_filename"] = dest.name
-            item["relative_path"] = relative_to_output(self._output_dir, dest)
-            media_payload.append(item)
+            key = (media.content_id, media.file_id)
+            if key in emitted_files:
+                continue
+            payload = _current_file_payload(self._output_dir, media, dest)
+            entry = entries.get(media.content_id)
+            if entry is None:
+                entry = _content_payload(
+                    content_id=media.content_id,
+                    category=media.content_category,
+                    title="",
+                    visible_status="visible",
+                    kind=VisibilityKind.VISIBLE.value,
+                    files=[],
+                )
+                add_entry(entry)
+            entry["files"].append(payload)
+            emitted_files.add(key)
+
+        for skipped in info.skipped_contents:
+            if skipped.content_id in entries:
+                continue
+            files = local_groups.pop(skipped.content_id, [])
+            prior = priors.get(skipped.content_id)
+            current_text = skipped.text
+            retained_text = prior.text if prior is not None else ""
+            if not files and not current_text.strip() and not retained_text.strip():
+                continue
+            entry = _content_payload(
+                content_id=skipped.content_id,
+                category=skipped.category
+                or (prior.category if prior is not None else "")
+                or local_categories.get(skipped.content_id, "")
+                or "unknown",
+                title=skipped.title or (prior.title if prior is not None else ""),
+                visible_status="" if skipped.status == "(empty)" else skipped.status,
+                kind=skipped.kind.value,
+                files=files,
+            )
+            if current_text.strip():
+                _attach_text(entry, current_text, "current")
+            else:
+                _attach_text(entry, retained_text, "retained")
+            add_entry(entry)
+
+        orphan_ids = sorted(
+            set(local_groups) | {cid for cid, prior in priors.items() if prior.text.strip()}
+        )
+        for content_id in orphan_ids:
+            if content_id in entries:
+                continue
+            files = local_groups.pop(content_id, [])
+            prior = priors.get(content_id)
+            text = prior.text if prior is not None else ""
+            if not files and not text.strip():
+                continue
+            entry = _content_payload(
+                content_id=content_id,
+                category=(prior.category if prior is not None and prior.category else "")
+                or local_categories.get(content_id, "")
+                or "unknown",
+                title=prior.title if prior is not None else "",
+                visible_status="",
+                kind="retained",
+                files=files,
+            )
+            _attach_text(entry, text, "retained")
+            add_entry(entry)
+
         payload = {
             "post_id": info.post_id,
             "title": info.title,
@@ -411,13 +534,13 @@ class PostDownloader:
             "fanclub_name": info.fanclub_name,
             "skipped_contents": [
                 {
-                    "content_id": s.content_id,
-                    "status": s.status,
-                    "kind": s.kind.value,
+                    "content_id": skipped.content_id,
+                    "status": skipped.status,
+                    "kind": skipped.kind.value,
                 }
-                for s in info.skipped_contents
+                for skipped in info.skipped_contents
             ],
-            "media": media_payload,
+            "contents": [entries[content_id] for content_id in order],
             "raw_keys": sorted(raw_post.keys()),
         }
         path = post_dir / "metadata.json"
@@ -428,6 +551,33 @@ class PostDownloader:
             fh.flush()
             os.fsync(fh.fileno())
         tmp.replace(path)
+
+    def _local_only_groups(
+        self,
+        post_id: str,
+        current_keys: set[tuple[str, str]],
+    ) -> tuple[dict[str, list[dict]], dict[str, str]]:
+        groups: dict[str, list[dict]] = {}
+        categories: dict[str, str] = {}
+        for record in self._db.iter_ok_media(post_id=post_id):
+            key = (record.content_id, record.file_id)
+            if key in current_keys:
+                continue
+            if not local_file_matches_record(self._output_dir, record):
+                continue
+            groups.setdefault(record.content_id, []).append(
+                {
+                    "file_id": record.file_id,
+                    "url": record.source_url or "",
+                    "local_filename": Path(record.relative_path).name,
+                    "relative_path": record.relative_path,
+                    "availability": "local_only",
+                }
+            )
+            categories.setdefault(record.content_id, record.category)
+        for files in groups.values():
+            files.sort(key=lambda item: item["file_id"])
+        return groups, categories
 
     def _download_media(
         self,
@@ -657,3 +807,100 @@ def warn_if_legacy_layout(output_dir: Path) -> None:
                 output_dir,
             )
             return
+
+
+@dataclass(frozen=True, slots=True)
+class _PriorContent:
+    text: str = ""
+    title: str = ""
+    category: str = ""
+
+
+def _load_prior_contents(post_dir: Path) -> dict[str, _PriorContent]:
+    """直前の metadata.json から本文とコンテンツ属性を読む。"""
+    path = post_dir / "metadata.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        logger.warning("既存 metadata.json を読めなかった: %s", path)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    found: dict[str, _PriorContent] = {}
+    for content in data.get("contents") or []:
+        if not isinstance(content, dict):
+            continue
+        content_id = str(content.get("content_id") or "")
+        if not content_id:
+            continue
+        text = content.get("text")
+        title = content.get("title")
+        category = content.get("category")
+        found[content_id] = _PriorContent(
+            text=text if isinstance(text, str) else "",
+            title=title if isinstance(title, str) else "",
+            category=category if isinstance(category, str) else "",
+        )
+    return found
+
+
+def _visible_contents(info: PostInfo) -> list[PostContent]:
+    if info.contents:
+        return info.contents
+    grouped: dict[str, PostContent] = {}
+    order: list[str] = []
+    for media in info.media:
+        content = grouped.get(media.content_id)
+        if content is None:
+            content = PostContent(
+                content_id=media.content_id,
+                category=media.content_category,
+                title="",
+                visible_status="visible",
+                kind=VisibilityKind.VISIBLE,
+            )
+            grouped[media.content_id] = content
+            order.append(media.content_id)
+        content.media.append(media)
+    return [grouped[content_id] for content_id in order]
+
+
+def _content_payload(
+    *,
+    content_id: str,
+    category: str,
+    title: str,
+    visible_status: str,
+    kind: str,
+    files: list[dict],
+) -> dict:
+    return {
+        "content_id": content_id,
+        "category": category,
+        "title": title,
+        "visible_status": visible_status,
+        "kind": kind,
+        "files": files,
+    }
+
+
+def _attach_text(entry: dict, text: str, source: str) -> None:
+    if not text.strip():
+        return
+    entry["text"] = text
+    entry["text_source"] = source
+
+
+def _current_file_payload(output_dir: Path, media: MediaFile, dest: Path) -> dict:
+    item = {
+        "file_id": media.file_id,
+        "url": redact_url(media.url),
+    }
+    if media.filename_hint:
+        item["filename_hint"] = media.filename_hint
+    item["local_filename"] = dest.name
+    item["relative_path"] = relative_to_output(output_dir, dest)
+    item["availability"] = "current"
+    return item

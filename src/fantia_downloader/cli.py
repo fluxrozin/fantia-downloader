@@ -9,7 +9,12 @@ from pathlib import Path
 
 from fantia_downloader import __version__
 from fantia_downloader.archive_db import ArchiveDb
-from fantia_downloader.auth import default_cookies_path, resolve_session_id
+from fantia_downloader.auth import (
+    cookies_output_path,
+    default_cookies_path,
+    resolve_session_id,
+    save_session_id,
+)
 from fantia_downloader.browser_cookies import supported_browsers
 from fantia_downloader.client import FantiaClient
 from fantia_downloader.config import (
@@ -60,7 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "例:\n"
             "  fantia-downloader https://fantia.jp/fanclubs/12345\n"
-            "  fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser chrome\n"
+            "  fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser firefox --save-cookies\n"
             "  fantia-downloader https://fantia.jp/posts/67890 --dry-run\n"
             "  fantia-downloader --verify https://fantia.jp/fanclubs/12345\n"
             "  fantia-downloader migrate -o downloads --dry-run\n"
@@ -104,6 +109,17 @@ def build_parser() -> argparse.ArgumentParser:
             "ログイン済みブラウザから fantia.jp の _session_id を取得する"
             f"（例: chrome, firefox, chrome:Profile 1）。対応: {browsers}。"
             " 要: uv sync --extra browser"
+        ),
+    )
+    parser.add_argument(
+        "--save-cookies",
+        action="store_true",
+        help=(
+            "ログイン確認後に _session_id を cookies ファイルへ保存する。"
+            " 保存先は環境変数 FANTIA_COOKIES_FILE、設定の cookies_file、"
+            f"なければ {default_cookies}。"
+            " --cookies-from-browser と併用する。既存ファイルは上書きする。"
+            " --verify とは同時に使えない"
         ),
     )
     parser.add_argument(
@@ -393,6 +409,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--cookies-file と --cookies-from-browser は同時に指定できない"
         )
+    if args.save_cookies and args.verify:
+        parser.error("--save-cookies は --verify と同時に使えない")
 
     if not args.targets and not args.verify:
         parser.error(
@@ -479,6 +497,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with FantiaClient(session_id, request_interval=interval) as client:
             client.ensure_session()
+            if args.save_cookies:
+                cookies_path = cookies_output_path(config.cookies_file)
+                replaced = save_session_id(cookies_path, session_id)
+                if replaced:
+                    logging.info("cookies を上書き保存した: %s", cookies_path)
+                else:
+                    logging.info("cookies を保存した: %s", cookies_path)
             if args.dry_run:
                 with ArchiveDb(
                     output_dir,
@@ -539,12 +564,14 @@ def main(argv: list[str] | None = None) -> int:
                     stats = downloader.stats
                     logging.info(
                         "完了: posts=%s downloaded=%s skipped_existing=%s "
-                        "権限不足スキップ=%s unknown_visibility=%s "
+                        "権限不足スキップ=%s 期限切れスキップ=%s "
+                        "unknown_visibility=%s "
                         "failed=%s failed_permanent=%s dry_run=%s",
                         stats.posts,
                         stats.downloaded,
                         stats.skipped_existing,
                         stats.skipped_locked,
+                        stats.skipped_expired,
                         stats.unknown_visibility,
                         stats.failed,
                         stats.failed_permanent,
@@ -554,6 +581,11 @@ def main(argv: list[str] | None = None) -> int:
                         logging.info(
                             "権限不足スキップ %s 件は visible_status が閲覧不可の content である",
                             stats.skipped_locked,
+                        )
+                    if stats.skipped_expired:
+                        logging.info(
+                            "期限切れスキップ %s 件は visible_status が expired の content である",
+                            stats.skipped_expired,
                         )
                     if stats.unknown_visibility:
                         logging.warning(

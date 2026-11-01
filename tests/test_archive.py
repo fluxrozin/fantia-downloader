@@ -10,12 +10,19 @@ import httpx
 from fantia_downloader.archive_db import (
     ArchiveDb,
     local_file_matches_record,
+    relative_to_output,
     stable_post_dir,
 )
 from fantia_downloader.client import FantiaClient, create_fantia_cookies
 from fantia_downloader.downloader import PostDownloader
 from fantia_downloader.migrate import migrate_output_tree
-from fantia_downloader.models import MediaFile, PostInfo
+from fantia_downloader.models import (
+    MediaFile,
+    PostContent,
+    PostInfo,
+    SkippedContent,
+    VisibilityKind,
+)
 
 
 def test_archive_db_roundtrip(tmp_path: Path) -> None:
@@ -327,6 +334,15 @@ def test_migrate_legacy_layout(tmp_path: Path) -> None:
         assert record.source_url == "https://fantia.jp/a.jpg"
         assert local_file_matches_record(tmp_path, record)
 
+    payload = json.loads((dest / "metadata.json").read_text(encoding="utf-8"))
+    assert "media" not in payload
+    content = payload["contents"][0]
+    assert content["content_id"] == "100"
+    assert content["category"] == "photo_gallery"
+    assert content["files"][0]["file_id"] == "1"
+    assert content["files"][0]["url"] == "https://fantia.jp/a.jpg"
+    assert content["files"][0]["relative_path"] == "fanclub_10/post_20/100_1.jpg"
+
 
 def test_cli_migrate_dry_run(tmp_path: Path) -> None:
     from fantia_downloader.cli import main
@@ -369,8 +385,229 @@ def test_metadata_includes_local_filename(tmp_path: Path) -> None:
         downloader._write_metadata(post_dir, info, {"id": 20}, planned)
 
     payload = json.loads((post_dir / "metadata.json").read_text(encoding="utf-8"))
-    media = payload["media"][0]
+    assert "media" not in payload
+    content = payload["contents"][0]
+    assert content["content_id"] == "100"
+    assert content["category"] == "photo_gallery"
+    assert content["kind"] == "visible"
+    media = content["files"][0]
     assert media["local_filename"] == "100_99.jpg"
     assert media["relative_path"] == "fanclub_10/post_20/100_99.jpg"
     assert media["url"] == "https://fantia.jp/uploads/photo/original/abc123.jpg"
     assert "sig=" not in media["url"]
+    assert media["availability"] == "current"
+    assert "content_id" not in media
+
+
+def test_metadata_retains_local_only_media(tmp_path: Path) -> None:
+    """権限喪失後も DB 上の取得済み media を metadata に残す。"""
+    post_dir = stable_post_dir(tmp_path, "10", "20")
+    post_dir.mkdir(parents=True)
+    locked_path = post_dir / "200_88.jpg"
+    locked_path.write_bytes(b"locked-bytes")
+
+    with ArchiveDb(tmp_path) as db:
+        db.upsert_fanclub("10", "club")
+        db.upsert_post(
+            post_id="20",
+            fanclub_id="10",
+            title="t",
+            posted_at="",
+        )
+        db.upsert_media_ok(
+            post_id="20",
+            content_id="200",
+            file_id="88",
+            category="photo_gallery",
+            relative_path=relative_to_output(tmp_path, locked_path),
+            source_url="https://fantia.jp/uploads/photo/original/paid.jpg?sig=1",
+            content_length=len(b"locked-bytes"),
+            etag=None,
+            last_modified=None,
+            sha256=None,
+        )
+
+        # いま visible なのは無料 content のみ
+        info = PostInfo(
+            post_id="20",
+            title="t",
+            posted_at="",
+            fanclub_id="10",
+            fanclub_name="club",
+            media=[
+                MediaFile(
+                    "99",
+                    "https://fantia.jp/uploads/photo/original/free.jpg",
+                    "100",
+                    "photo_gallery",
+                ),
+            ],
+            skipped_contents=[
+                SkippedContent("200", "uncatchable", VisibilityKind.LOCKED),
+            ],
+        )
+        downloader = PostDownloader(
+            client=None,  # type: ignore[arg-type]
+            output_dir=tmp_path,
+            archive_db=db,
+            dry_run=True,
+            check_remote_meta=False,
+        )
+        planned = downloader._plan_media(info, post_dir)
+        downloader._write_metadata(post_dir, info, {"id": 20}, planned)
+
+    payload = json.loads((post_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert payload["skipped_contents"] == [
+        {"content_id": "200", "status": "uncatchable", "kind": "locked"}
+    ]
+    assert "text" not in payload["skipped_contents"][0]
+    by_content = {c["content_id"]: c for c in payload["contents"]}
+    assert by_content["100"]["files"][0]["availability"] == "current"
+    retained_content = by_content["200"]
+    assert retained_content["kind"] == "locked"
+    assert retained_content["category"] == "photo_gallery"
+    assert retained_content["visible_status"] == "uncatchable"
+    retained = retained_content["files"][0]
+    assert retained["availability"] == "local_only"
+    assert retained["local_filename"] == "200_88.jpg"
+    assert retained["relative_path"] == "fanclub_10/post_20/200_88.jpg"
+    assert retained["url"] == "https://fantia.jp/uploads/photo/original/paid.jpg"
+    assert "sig=" not in retained["url"]
+
+
+def test_metadata_keeps_content_text(tmp_path: Path) -> None:
+    """本文は contents に置き、見えなくなったあとも引き継ぐ。"""
+    post_dir = stable_post_dir(tmp_path, "10", "20")
+    post_dir.mkdir(parents=True)
+    media = MediaFile(
+        "99",
+        "https://fantia.jp/uploads/blog/99.jpg",
+        "100",
+        "blog",
+    )
+    visible = PostContent(
+        content_id="100",
+        category="blog",
+        title="日記",
+        visible_status="visible",
+        kind=VisibilityKind.VISIBLE,
+        text="hello\n[image:99]",
+        media=[media],
+    )
+
+    def write(info: PostInfo) -> dict:
+        with ArchiveDb(tmp_path) as db:
+            downloader = PostDownloader(
+                client=None,  # type: ignore[arg-type]
+                output_dir=tmp_path,
+                archive_db=db,
+                dry_run=True,
+                check_remote_meta=False,
+            )
+            planned = downloader._plan_media(info, post_dir)
+            downloader._write_metadata(post_dir, info, {"id": 20}, planned)
+        return json.loads((post_dir / "metadata.json").read_text(encoding="utf-8"))
+
+    base = dict(
+        post_id="20",
+        title="t",
+        posted_at="",
+        fanclub_id="10",
+        fanclub_name="club",
+    )
+    payload = write(PostInfo(**base, media=[media], contents=[visible]))
+    content = payload["contents"][0]
+    assert content["text"] == "hello\n[image:99]"
+    assert content["text_source"] == "current"
+    assert content["title"] == "日記"
+    assert content["files"][0]["file_id"] == "99"
+    assert payload["skipped_contents"] == []
+
+    cleared = PostContent(
+        content_id="100",
+        category="blog",
+        title="日記",
+        visible_status="visible",
+        kind=VisibilityKind.VISIBLE,
+        text="",
+        media=[media],
+    )
+    payload = write(PostInfo(**base, media=[media], contents=[cleared]))
+    assert "text" not in payload["contents"][0]
+
+    payload = write(PostInfo(**base, media=[media], contents=[visible]))
+    locked = PostInfo(
+        **base,
+        media=[],
+        skipped_contents=[
+            SkippedContent(
+                "100",
+                "uncatchable",
+                VisibilityKind.LOCKED,
+                category="blog",
+                title="日記",
+            )
+        ],
+    )
+    payload = write(locked)
+    content = payload["contents"][0]
+    assert content["kind"] == "locked"
+    assert content["text"] == "hello\n[image:99]"
+    assert content["text_source"] == "retained"
+    assert content["files"] == []
+    assert "text" not in payload["skipped_contents"][0]
+
+    payload = write(PostInfo(**base))
+    content = payload["contents"][0]
+    assert content["kind"] == "retained"
+    assert content["category"] == "blog"
+    assert content["title"] == "日記"
+    assert content["text"] == "hello\n[image:99]"
+    assert content["text_source"] == "retained"
+    assert payload["skipped_contents"] == []
+
+
+def test_migrate_keeps_content_text(tmp_path: Path) -> None:
+    post_dir = stable_post_dir(tmp_path, "10", "20")
+    post_dir.mkdir(parents=True)
+    (post_dir / "100_9.jpg").write_bytes(b"img")
+    (post_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "post_id": "20",
+                "title": "t",
+                "fanclub_id": "10",
+                "fanclub_name": "club",
+                "skipped_contents": [],
+                "contents": [
+                    {
+                        "content_id": "100",
+                        "category": "blog",
+                        "title": "日記",
+                        "visible_status": "visible",
+                        "kind": "visible",
+                        "text": "本文\n[image:9]",
+                        "text_source": "current",
+                        "files": [
+                            {
+                                "file_id": "9",
+                                "url": "https://fantia.jp/a.jpg?x=1",
+                            }
+                        ],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    stats = migrate_output_tree(tmp_path, dry_run=False)
+    assert stats.errors == 0
+    payload = json.loads((post_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert "media" not in payload
+    content = payload["contents"][0]
+    assert content["text"] == "本文\n[image:9]"
+    assert content["text_source"] == "current"
+    assert content["title"] == "日記"
+    assert content["files"][0]["relative_path"] == "fanclub_10/post_20/100_9.jpg"
+    assert content["files"][0]["url"] == "https://fantia.jp/a.jpg"

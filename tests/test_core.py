@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -11,9 +14,11 @@ import pytest
 from fantia_downloader.auth import (
     ENV_COOKIES_FILE,
     ENV_SESSION_ID,
+    cookies_output_path,
     default_cookies_path,
     load_session_id_from_stdin,
     resolve_session_id,
+    save_session_id,
 )
 from fantia_downloader.client import (
     FantiaClient,
@@ -150,9 +155,40 @@ def test_list_page_structure_error() -> None:
 def test_classify_visibility() -> None:
     assert classify_visibility("visible") == VisibilityKind.VISIBLE
     assert classify_visibility("uncatchable") == VisibilityKind.LOCKED
+    assert classify_visibility("expired") == VisibilityKind.EXPIRED
+    assert classify_visibility("Expired") == VisibilityKind.EXPIRED
     assert classify_visibility("weird_new_status") == VisibilityKind.UNKNOWN
     assert classify_visibility("") == VisibilityKind.UNKNOWN
     assert classify_visibility("   ") == VisibilityKind.UNKNOWN
+
+
+def test_extract_expired_content_is_not_unknown(caplog: pytest.LogCaptureFixture) -> None:
+    post = {
+        "id": 8,
+        "title": "old",
+        "posted_at": "",
+        "fanclub": {"id": 1, "name": "c"},
+        "post_contents": [
+            {
+                "id": 80,
+                "category": "photo_gallery",
+                "visible_status": "expired",
+                "post_content_photos": [
+                    {"id": 1, "url": {"original": "https://cdn.example/expired.jpg"}},
+                ],
+            }
+        ],
+    }
+    with caplog.at_level(logging.INFO):
+        info = extract_post_info(post)
+    assert info.media == []
+    assert info.contents == []
+    assert info.expired_count == 1
+    assert info.unknown_visibility_count == 0
+    assert info.skipped_contents[0].kind == VisibilityKind.EXPIRED
+    assert info.skipped_contents[0].status == "expired"
+    assert any("期限切れ" in rec.message for rec in caplog.records)
+    assert not any(rec.levelno >= logging.WARNING for rec in caplog.records)
 
 
 def test_extract_post_info_photos_and_blog() -> None:
@@ -212,6 +248,9 @@ def test_extract_post_info_photos_and_blog() -> None:
     assert len(info.media) == 2
     assert info.media[0].url.endswith("/1.jpg")
     assert info.media[1].url.endswith("/99.jpg")
+    assert [c.content_id for c in info.contents] == ["100", "200"]
+    assert info.contents[1].text == "hello\n[image:99]"
+    assert info.contents[1].media[0].file_id == "99"
     assert info.locked_count == 1
     assert info.unknown_visibility_count == 2
     assert info.skipped_contents[0].kind == VisibilityKind.LOCKED
@@ -244,6 +283,7 @@ def test_extract_post_info_blog_comment_lead() -> None:
     assert len(info.media) == 1
     assert info.media[0].content_id == "post-body"
     assert info.media[0].url.endswith("/7.jpg")
+    assert info.contents[0].text == "[image:7]"
 
 
 def test_extract_post_info_video_file() -> None:
@@ -274,6 +314,54 @@ def test_extract_post_info_video_file() -> None:
     assert info.media[0].content_id == "500"
     assert info.media[0].url.endswith("/posts/2/download/500")
     assert info.media[0].filename_hint == "clip.mp4"
+    assert [c.content_id for c in info.contents] == ["500", "501"]
+    assert info.contents[1].media == []
+    assert info.contents[1].text == ""
+
+
+def test_extract_plain_comment_and_locked_blog_text() -> None:
+    blog = {
+        "ops": [
+            {"insert": "secret"},
+            {
+                "insert": {
+                    "fantiaImage": {
+                        "id": 1,
+                        "original_url": "/uploads/locked/1.jpg",
+                    }
+                }
+            },
+        ]
+    }
+    post = {
+        "id": 4,
+        "title": "note",
+        "posted_at": "",
+        "fanclub": {"id": 1, "name": "c"},
+        "post_contents": [
+            {
+                "id": 9,
+                "title": "本文",
+                "category": "text",
+                "visible_status": "visible",
+                "comment": "  こんにちは\n",
+            },
+            {
+                "id": 10,
+                "title": "有料",
+                "category": "blog",
+                "visible_status": "uncatchable",
+                "comment": json.dumps(blog),
+            },
+        ],
+    }
+    info = extract_post_info(post)
+    assert info.contents[0].title == "本文"
+    assert info.contents[0].text == "  こんにちは\n"
+    assert info.contents[0].media == []
+    assert info.media == []
+    assert info.skipped_contents[0].text == "secret\n[image:1]"
+    assert info.skipped_contents[0].category == "blog"
 
 
 def test_media_filename_avoids_duplicate_ids() -> None:
@@ -614,9 +702,253 @@ def test_cli_parses_cookies_from_browser() -> None:
             "https://fantia.jp/fanclubs/1",
             "--cookies-from-browser",
             "chrome:Profile 1",
+            "--save-cookies",
         ]
     )
     assert args.cookies_from_browser == "chrome:Profile 1"
+    assert args.save_cookies is True
+
+
+def test_cookies_output_path_priority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    default = tmp_path / "default.txt"
+    configured = tmp_path / "from-config.txt"
+    from_env = tmp_path / "from-env.txt"
+    monkeypatch.setattr(
+        "fantia_downloader.auth.default_cookies_path",
+        lambda: default,
+    )
+    monkeypatch.delenv(ENV_COOKIES_FILE, raising=False)
+    assert cookies_output_path(None) == default
+    assert cookies_output_path(configured) == configured
+    monkeypatch.setenv(ENV_COOKIES_FILE, str(from_env))
+    assert cookies_output_path(configured) == from_env
+
+
+def test_save_session_id_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "nested" / "cookies.txt"
+    assert save_session_id(path, "first-secret") is False
+    assert load_session_id_from_file(path) == "first-secret"
+    assert path.read_bytes() == b"first-secret\n"
+    assert save_session_id(path, "second-secret") is True
+    assert load_session_id_from_file(path) == "second-secret"
+    assert list(path.parent.glob(".cookies.txt.*.tmp")) == []
+    if sys.platform != "win32":
+        return
+    result = subprocess.run(
+        ["icacls", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "(I)" not in result.stdout
+    assert "Everyone" not in result.stdout
+    assert "BUILTIN\\Users" not in result.stdout
+
+
+def test_save_session_id_rejects_newline(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="不正"):
+        save_session_id(tmp_path / "cookies.txt", "a\nb")
+    assert not (tmp_path / "cookies.txt").exists()
+
+
+def test_save_session_id_rejects_directory(tmp_path: Path) -> None:
+    path = tmp_path / "cookies.txt"
+    path.mkdir()
+    with pytest.raises(OSError, match="ファイルではない"):
+        save_session_id(path, "secret")
+
+
+def test_save_session_id_rejects_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "real.txt"
+    target.write_text("old\n", encoding="utf-8")
+    link = tmp_path / "cookies.txt"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("シンボリックリンクを作成できない")
+    with pytest.raises(OSError, match="シンボリックリンク"):
+        save_session_id(link, "new-secret")
+    assert target.read_text(encoding="utf-8") == "old\n"
+
+
+def test_save_session_id_keeps_existing_when_restrict_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "cookies.txt"
+    path.write_text("old\n", encoding="utf-8")
+
+    def boom(_path: Path) -> None:
+        raise OSError("acl failed")
+
+    monkeypatch.setattr("fantia_downloader.auth._restrict_file_permissions", boom)
+    with pytest.raises(OSError, match="acl failed"):
+        save_session_id(path, "new-secret")
+    assert path.read_text(encoding="utf-8") == "old\n"
+    assert list(tmp_path.glob(".cookies.txt.*.tmp")) == []
+
+
+def test_save_session_id_warns_when_under_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    caplog.set_level(logging.WARNING)
+    path = tmp_path / "cookies.txt"
+    save_session_id(path, "cwd-secret")
+    assert "カレントディレクトリ" in caplog.text
+    assert "cwd-secret" not in caplog.text
+
+
+def test_cli_save_cookies_and_verify_conflict() -> None:
+    from fantia_downloader.cli import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--save-cookies", "--verify"])
+    assert exc.value.code == 2
+
+
+def test_cli_save_cookies_after_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from fantia_downloader.cli import main
+
+    dest = tmp_path / "saved" / "cookies.txt"
+    monkeypatch.delenv(ENV_COOKIES_FILE, raising=False)
+    monkeypatch.setattr(
+        "fantia_downloader.auth.default_cookies_path",
+        lambda: dest,
+    )
+    monkeypatch.setattr(
+        "fantia_downloader.cli.resolve_session_id",
+        lambda **_kwargs: ("browser-secret", "--cookies-from-browser (firefox)"),
+    )
+    monkeypatch.setattr("fantia_downloader.cli.FantiaClient", _SaveCookiesClient)
+    monkeypatch.setattr("fantia_downloader.cli._run_target", lambda *_a, **_k: None)
+    caplog.set_level(logging.INFO)
+
+    code = main(
+        [
+            "https://fantia.jp/posts/1",
+            "--dry-run",
+            "--cookies-from-browser",
+            "firefox",
+            "--save-cookies",
+            "--config",
+            str(tmp_path / "absent.toml"),
+            "-o",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert code == 0
+    assert load_session_id_from_file(dest) == "browser-secret"
+    assert "cookies を保存した" in caplog.text
+    assert "browser-secret" not in caplog.text
+
+
+def test_cli_save_cookies_skips_file_when_login_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fantia_downloader.cli import main
+
+    dest = tmp_path / "saved" / "cookies.txt"
+    monkeypatch.delenv(ENV_COOKIES_FILE, raising=False)
+    monkeypatch.setattr(
+        "fantia_downloader.auth.default_cookies_path",
+        lambda: dest,
+    )
+    monkeypatch.setattr(
+        "fantia_downloader.cli.resolve_session_id",
+        lambda **_kwargs: ("browser-secret", "--cookies-from-browser (firefox)"),
+    )
+
+    class RejectClient(_SaveCookiesClient):
+        def ensure_session(self) -> None:
+            raise AuthenticationError("ログインできない")
+
+    monkeypatch.setattr("fantia_downloader.cli.FantiaClient", RejectClient)
+    code = main(
+        [
+            "https://fantia.jp/posts/1",
+            "--dry-run",
+            "--cookies-from-browser",
+            "firefox",
+            "--save-cookies",
+            "--config",
+            str(tmp_path / "absent.toml"),
+            "-o",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert code == 2
+    assert not dest.exists()
+
+
+def test_cli_save_cookies_stops_before_download_on_write_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fantia_downloader.cli import main
+
+    dest = tmp_path / "cookies.txt"
+    monkeypatch.delenv(ENV_COOKIES_FILE, raising=False)
+    monkeypatch.setattr(
+        "fantia_downloader.auth.default_cookies_path",
+        lambda: dest,
+    )
+    monkeypatch.setattr(
+        "fantia_downloader.cli.resolve_session_id",
+        lambda **_kwargs: ("browser-secret", "--cookies-from-browser (firefox)"),
+    )
+    monkeypatch.setattr("fantia_downloader.cli.FantiaClient", _SaveCookiesClient)
+
+    def fail_save(_path: Path, _session_id: str) -> bool:
+        raise OSError("disk full")
+
+    called = {"run": False}
+
+    def run_target(*_args: object, **_kwargs: object) -> None:
+        called["run"] = True
+
+    monkeypatch.setattr("fantia_downloader.cli.save_session_id", fail_save)
+    monkeypatch.setattr("fantia_downloader.cli._run_target", run_target)
+    code = main(
+        [
+            "https://fantia.jp/posts/1",
+            "--dry-run",
+            "--cookies-from-browser",
+            "firefox",
+            "--save-cookies",
+            "--config",
+            str(tmp_path / "absent.toml"),
+            "-o",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert code == 1
+    assert called["run"] is False
+
+
+class _SaveCookiesClient:
+    def __init__(self, session_id: str, request_interval: float = 0.5) -> None:
+        self.session_id = session_id
+
+    def __enter__(self) -> "_SaveCookiesClient":
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+    def ensure_session(self) -> None:
+        return None
 
 
 def test_load_config_and_relative_paths(tmp_path: Path) -> None:

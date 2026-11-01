@@ -52,6 +52,14 @@ uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser
 
 失敗する場合は、次の「ファイルの用意」で cookies.txt を渡すこと。
 
+ログイン確認に成功したセッションは `--save-cookies` でファイルへ保存できる。保存先は次回のファイル解決と同じ順で、`FANTIA_COOKIES_FILE`、設定の `cookies_file`、なければデフォルトパスである。中身は `_session_id` の値1行で、既存ファイルは上書きする。値はログに出さない。権限は現在のユーザーだけが読み書きできるようにする。
+
+```bash
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser firefox --save-cookies
+```
+
+次回以降は `--cookies-from-browser` を省ける。`--verify` とは同時に使えない。
+
 ### ファイルの用意
 
 1. ブラウザで [Fantia](https://fantia.jp) にログインする
@@ -170,6 +178,7 @@ uv run fantia-downloader post 67890
 | `--init-config`          | サンプル設定を作成して終了                                                   |
 | `--cookies-file`         | 認証ファイル（`-` で標準入力）。省略時は上記優先順位で解決                   |
 | `--cookies-from-browser` | ログイン済みブラウザから `_session_id` を取得（`--cookies-file` と同時不可） |
+| `--save-cookies`         | ログイン確認後に `_session_id` を次回使う cookies ファイルへ保存する（`--verify` と同時不可） |
 | `-o/--output`            | 保存先（default: 設定または `downloads`）                                    |
 | `--concurrency`          | メディア同時ダウンロード数（default: 設定または 2）                          |
 | `--interval`             | リクエスト間隔秒（default: 設定または 0.5）                                  |
@@ -199,11 +208,33 @@ downloads/
   fantia-archive.sqlite
   fanclub_{fanclub_id}/
     post_{post_id}/
-      metadata.json          # media に local_filename / relative_path を含む
+      metadata.json          # contents と skipped_contents を含む
       {content_id}_{photo_id}.jpg
 ```
 
 差分判定は SQLite 索引と実ファイルの存在・サイズ・source_url（クエリ除去後）で行う。タイトル変更でもパスは変わらない。手動削除時は再ダウンロードする。`--verify` で SHA 不一致は `corrupt` になり次回再取得対象になる。SHA 未登録なら検証時に計算して保存する。
+
+### metadata.json
+
+`contents` は `post_contents` 1 件につき 1 要素である。ファイルは各要素の `files` にぶら下げる。ブログ本文と投稿リード（`content_id` が `post-body`）は `text` に残す。ブログの `comment` は Quill Delta を文字列へ畳み、画像の位置は `[image:{file_id}]` とする。`blog` 以外の `comment` はそのまま残す。空の本文はキーを書かない。
+
+`files` の `availability` は今回見えている `current` と、DB 上 `ok` かつ実ファイルがある過去取得分 `local_only` である。プラン解約後の再実行でもローカル対応表は消えない。本文は今回の応答があれば `text_source: current` で上書きする。応答に本文が無いときは直前の `metadata.json` から `text_source: retained` として引き継ぐ。API から消えたが手元にファイルまたは本文があるコンテンツは `kind: retained` である。
+
+`migrate` は旧形式のフラットな `media` 配列を `contents` にまとめ、既にある本文は維持する。
+
+### skipped_contents（権限・不可視）
+
+閲覧できない `post_contents` はダウンロードせず、`metadata.json` の `skipped_contents` に記録する。既存ファイルの差分スキップ（完了ログの `skipped_existing`）とは別である。本文とファイルはここには入れず、残っている場合は `contents` 側に置く。
+
+各要素は `content_id` / `status`（API の素の `visible_status`。空なら `"(empty)"`）/ `kind` を持つ。
+
+| kind      | 意味               | 例                                                                 |
+| --------- | ------------------ | ------------------------------------------------------------------ |
+| `locked`  | 既知の権限不足・非公開 | `uncatchable`, `invisible`, `locked`, `members_only`, `plan_only` |
+| `expired` | 閲覧期限切れ         | `expired`                                                          |
+| `unknown` | 未対応または欠落     | 新ステータス、空文字                                                 |
+
+完了ログの「権限不足スキップ」「期限切れスキップ」「unknown_visibility」はここを集計した値である。`expired` は既知の期限切れであり、仕様変更の警告には含めない。`unknown` が増えたらサイト仕様変更の可能性がある。`skipped_contents` は常に今回の権限状態を正とする。ファイルも本文も無いロック済み・期限切れコンテンツは `skipped_contents` だけに残る。
 
 旧レイアウト `{fanclub_id}_{name}/{post_id}_{title}/` がある場合は `migrate` で移行すること。
 
@@ -218,7 +249,7 @@ NAS にメディアを置く場合は、設定で `database` をローカルに�
 3. `/fanclubs/{id}/posts?page=N` の HTML から投稿カード内の投稿 ID を収集する（最大ページ・重複集合で終了）
 4. `/api/v1/posts/{id}` から `post_contents` を取得する（CSRF は再利用。403 時のみ再取得して 1 回再試行）
 5. 写真ギャラリー・ブログ内画像・ファイル添付（動画含む）を安定IDパスへ保存し、DB にメタ／sha256 を記録する
-6. `visible_status` は `visible` / 既知の権限不足 / 未知（欠落含む）に分けて記録する
+6. `visible` 以外は `skipped_contents` として `metadata.json` に残し、既知の権限不足（`locked`）、期限切れ（`expired`）、未知（`unknown`、欠落含む）に分ける。`contents` はコンテンツごとに本文とファイルを持ち、今回分と DB 上の取得済み、直前まで残っていた本文をマージする
 
 ## 注意
 

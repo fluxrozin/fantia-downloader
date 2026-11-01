@@ -9,8 +9,10 @@ from urllib.parse import urljoin
 
 from fantia_downloader.util import require_numeric_id
 from fantia_downloader.models import (
+    KNOWN_EXPIRED_STATUSES,
     KNOWN_LOCKED_STATUSES,
     MediaFile,
+    PostContent,
     PostInfo,
     SkippedContent,
     VisibilityKind,
@@ -29,6 +31,8 @@ def classify_visibility(status: str) -> VisibilityKind:
     normalized = status.strip().lower()
     if normalized == "visible":
         return VisibilityKind.VISIBLE
+    if normalized in KNOWN_EXPIRED_STATUSES:
+        return VisibilityKind.EXPIRED
     if normalized in KNOWN_LOCKED_STATUSES:
         return VisibilityKind.LOCKED
     return VisibilityKind.UNKNOWN
@@ -66,16 +70,28 @@ def extract_post_info(post: dict[str, Any], *, include_thumb: bool = False) -> P
         status = str(content.get("visible_status") or "")
         kind = classify_visibility(status)
 
+        text, blog_files = _content_body(content, content_id, category)
         if kind != VisibilityKind.VISIBLE:
-            skipped = SkippedContent(
-                content_id=content_id,
-                status=status or "(empty)",
-                kind=kind,
+            info.skipped_contents.append(
+                SkippedContent(
+                    content_id=content_id,
+                    status=status or "(empty)",
+                    kind=kind,
+                    category=category,
+                    title=str(content.get("title") or ""),
+                    text=text,
+                )
             )
-            info.skipped_contents.append(skipped)
             if kind == VisibilityKind.LOCKED:
                 logger.info(
                     "投稿 %s の content %s は権限不足の可能性 (visible_status=%s)",
+                    info.post_id,
+                    content_id,
+                    status,
+                )
+            elif kind == VisibilityKind.EXPIRED:
+                logger.info(
+                    "投稿 %s の content %s は期限切れ (visible_status=%s)",
                     info.post_id,
                     content_id,
                     status,
@@ -90,7 +106,21 @@ def extract_post_info(post: dict[str, Any], *, include_thumb: bool = False) -> P
                 )
             continue
 
-        info.media.extend(_extract_content_media(content, content_id, category))
+        files = _extract_content_media(content, content_id, category)
+        if category == "blog":
+            files.extend(blog_files)
+        info.contents.append(
+            PostContent(
+                content_id=content_id,
+                category=category,
+                title=str(content.get("title") or ""),
+                visible_status=status,
+                kind=kind,
+                text=text,
+                media=files,
+            )
+        )
+        info.media.extend(files)
 
     return info
 
@@ -168,28 +198,55 @@ def _extract_content_media(
                 )
             )
 
-    if category == "blog":
-        files.extend(_extract_blog_images(content, content_id))
-
     return files
 
 
-def _extract_blog_images(content: dict[str, Any], content_id: str) -> list[MediaFile]:
+def _content_body(
+    content: dict[str, Any],
+    content_id: str,
+    category: str,
+) -> tuple[str, list[MediaFile]]:
+    """本文と、ブログ本文に埋まった画像を返す。
+
+    blog の comment は Quill Delta として畳む。それ以外の comment はそのまま残す。
+    """
+    if category == "blog":
+        return _extract_blog(content, content_id)
+    return _plain_comment(content), []
+
+
+def _plain_comment(content: dict[str, Any]) -> str:
     comment = content.get("comment")
     if not isinstance(comment, str) or not comment.strip():
-        return []
+        return ""
+    return comment
+
+
+def _extract_blog(
+    content: dict[str, Any],
+    content_id: str,
+) -> tuple[str, list[MediaFile]]:
+    comment = content.get("comment")
+    if not isinstance(comment, str) or not comment.strip():
+        return "", []
 
     try:
         payload = json.loads(comment)
     except json.JSONDecodeError:
         logger.debug("blog content %s の comment を JSON として読めなかった", content_id)
-        return []
+        return comment, []
+    if not isinstance(payload, dict):
+        return comment, []
 
+    parts: list[str] = []
     files: list[MediaFile] = []
     for op in payload.get("ops") or []:
         if not isinstance(op, dict):
             continue
         insert = op.get("insert")
+        if isinstance(insert, str):
+            parts.append(insert)
+            continue
         if not isinstance(insert, dict):
             continue
         image = insert.get("fantiaImage")
@@ -198,15 +255,19 @@ def _extract_blog_images(content: dict[str, Any], content_id: str) -> list[Media
         original = image.get("original_url")
         if not original:
             continue
+        file_id = str(image.get("id") or len(files))
+        if parts and not parts[-1].endswith("\n"):
+            parts.append("\n")
+        parts.append(f"[image:{file_id}]\n")
         files.append(
             MediaFile(
-                file_id=str(image.get("id") or len(files)),
+                file_id=file_id,
                 url=_absolute_url(str(original)),
                 content_id=content_id,
                 content_category="blog",
             )
         )
-    return files
+    return "".join(parts).strip(), files
 
 
 def _absolute_url(url: str) -> str:

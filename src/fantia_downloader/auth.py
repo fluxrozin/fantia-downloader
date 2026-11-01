@@ -1,9 +1,12 @@
-"""セッション認証情報の解決。"""
+"""セッション認証情報の解決と cookies ファイルへの保存。"""
 
 from __future__ import annotations
 
 import logging
 import os
+import secrets
+import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -41,6 +44,114 @@ def default_config_dir() -> Path:
 def default_cookies_path() -> Path:
     """デフォルトの cookies.txt パスを返す。"""
     return default_config_dir() / COOKIES_FILENAME
+
+
+def cookies_output_path(config_cookies_file: Path | None = None) -> Path:
+    """`--save-cookies` の保存先を返す。
+
+    次回、ブラウザ指定なしで解決するファイルと同じ順にする。
+    """
+    env_cookies = os.environ.get(ENV_COOKIES_FILE, "").strip()
+    if env_cookies:
+        return Path(env_cookies).expanduser()
+    if config_cookies_file is not None:
+        return config_cookies_file.expanduser()
+    return default_cookies_path()
+
+
+def save_session_id(path: Path, session_id: str) -> bool:
+    """`_session_id` を1行で保存する。
+
+    既存ファイルなら上書きして True を返す。新規なら False。
+    保存先は現在のユーザーだけが読み書きできる権限にする。
+    """
+    text = session_id.strip()
+    if not text or any(ch in text for ch in "\r\n"):
+        raise ValueError("保存する _session_id が不正である")
+
+    if path.is_symlink():
+        raise OSError(f"cookies の保存先がシンボリックリンクである: {path}")
+    if path.exists() and not path.is_file():
+        raise OSError(f"cookies の保存先がファイルではない: {path}")
+
+    _warn_if_under_cwd(path)
+    existed = path.is_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    try:
+        fd = os.open(tmp, flags, stat.S_IRUSR | stat.S_IWUSR)
+        try:
+            os.write(fd, (text + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        _restrict_file_permissions(tmp)
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    _restrict_file_permissions(path)
+    return existed
+
+
+def _warn_if_under_cwd(path: Path) -> None:
+    try:
+        path.resolve().relative_to(Path.cwd().resolve())
+    except ValueError:
+        return
+    logger.warning(
+        "cookies の保存先がカレントディレクトリ配下である: %s。"
+        "git や共有フォルダに置かないこと。",
+        path,
+    )
+
+
+def _restrict_file_permissions(path: Path) -> None:
+    """現在のユーザーだけが読み書きできる権限にする。"""
+    if sys.platform == "win32":
+        _restrict_windows_acl(path)
+        return
+    os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+
+
+def _restrict_windows_acl(path: Path) -> None:
+    account = _current_windows_account()
+    result = _run_hidden(
+        [
+            "icacls",
+            str(path),
+            "/inheritance:r",
+            "/grant:r",
+            f"{account}:(R,W)",
+        ]
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise OSError(f"cookies のアクセス権を制限できなかった: {detail}")
+
+
+def _current_windows_account() -> str:
+    result = _run_hidden(["whoami"])
+    account = (result.stdout or "").strip()
+    if result.returncode != 0 or "\\" not in account:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise OSError(f"現在のユーザーを取得できなかった: {detail}")
+    return account
+
+
+def _run_hidden(args: list[str]) -> subprocess.CompletedProcess[str]:
+    kwargs: dict[str, object] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        check=False,
+        **kwargs,
+    )
 
 
 def load_session_id_from_stdin() -> str:
