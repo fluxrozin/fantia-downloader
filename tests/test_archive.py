@@ -556,6 +556,7 @@ def test_metadata_keeps_content_text(tmp_path: Path) -> None:
     assert content["text_source"] == "retained"
     assert content["files"] == []
     assert "text" not in payload["skipped_contents"][0]
+    assert payload["skipped_contents"][0]["title"] == "日記"
 
     payload = write(PostInfo(**base))
     content = payload["contents"][0]
@@ -611,3 +612,96 @@ def test_migrate_keeps_content_text(tmp_path: Path) -> None:
     assert content["title"] == "日記"
     assert content["files"][0]["relative_path"] == "fanclub_10/post_20/100_9.jpg"
     assert content["files"][0]["url"] == "https://fantia.jp/a.jpg"
+
+
+def test_migrate_keeps_each_gallery_photo(tmp_path: Path) -> None:
+    post_dir = stable_post_dir(tmp_path, "10", "20")
+    post_dir.mkdir(parents=True)
+    for name in (
+        "7905989_30989261.jpeg",
+        "7905989_30989262.jpeg",
+        "7905989_30989263.jpeg",
+        "7905992_LongVideo_0.mov",
+    ):
+        (post_dir / name).write_bytes(name.encode())
+    (post_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "post_id": "20",
+                "title": "t",
+                "fanclub_id": "10",
+                "fanclub_name": "club",
+                "skipped_contents": [],
+                "contents": [
+                    {
+                        "content_id": "7905989",
+                        "category": "photo_gallery",
+                        "title": "さんぷる",
+                        "visible_status": "visible",
+                        "kind": "visible",
+                        "files": [
+                            {
+                                "file_id": "30989261",
+                                "url": "https://cc.fantia.jp/uploads/post_content_photo/file/30989261/a.jpeg",
+                                "local_filename": "7905989_30989261.jpeg",
+                                "availability": "current",
+                            },
+                            {
+                                "file_id": "30989262",
+                                "url": "https://cc.fantia.jp/uploads/post_content_photo/file/30989262/b.jpeg",
+                                "local_filename": "7905989_30989261.jpeg",
+                                "availability": "current",
+                            },
+                            {
+                                "file_id": "30989263",
+                                "url": "",
+                                "local_filename": "7905989_30989261.jpeg",
+                                "availability": "current",
+                            },
+                        ],
+                    },
+                    {
+                        "content_id": "7905992",
+                        "category": "file",
+                        "title": "動画",
+                        "visible_status": "visible",
+                        "kind": "visible",
+                        "files": [
+                            {
+                                "file_id": "7905992",
+                                "url": "https://fantia.jp/posts/20/download/7905992",
+                                "filename_hint": "LongVideo_0.mov",
+                                "local_filename": "7905992_LongVideo_0.mov",
+                                "availability": "current",
+                            }
+                        ],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    stats = migrate_output_tree(tmp_path, dry_run=False)
+    assert stats.errors == 0
+    payload = json.loads((post_dir / "metadata.json").read_text(encoding="utf-8"))
+    gallery = payload["contents"][0]
+    by_id = {item["file_id"]: item for item in gallery["files"]}
+    assert set(by_id) == {"30989261", "30989262", "30989263"}
+    assert by_id["30989261"]["local_filename"] == "7905989_30989261.jpeg"
+    assert by_id["30989262"]["local_filename"] == "7905989_30989262.jpeg"
+    assert by_id["30989263"]["local_filename"] == "7905989_30989263.jpeg"
+    assert by_id["30989261"]["url"].endswith("/30989261/a.jpeg")
+    assert by_id["30989262"]["url"].endswith("/30989262/b.jpeg")
+    assert by_id["30989263"]["url"] == ""
+    video = payload["contents"][1]
+    assert video["files"][0]["local_filename"] == "7905992_LongVideo_0.mov"
+    assert video["files"][0]["url"] == "https://fantia.jp/posts/20/download/7905992"
+
+    again = migrate_output_tree(tmp_path, dry_run=False)
+    assert again.errors == 0
+    payload = json.loads((post_dir / "metadata.json").read_text(encoding="utf-8"))
+    by_id = {item["file_id"]: item for item in payload["contents"][0]["files"]}
+    assert by_id["30989262"]["local_filename"] == "7905989_30989262.jpeg"
+    assert by_id["30989262"]["url"].endswith("/30989262/b.jpeg")

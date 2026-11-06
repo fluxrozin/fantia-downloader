@@ -57,10 +57,10 @@ def extract_post_info(post: dict[str, Any], *, include_thumb: bool = False) -> P
         if thumb is not None:
             contents.insert(0, thumb)
 
-    # 投稿リード本文（トップレベル）のリッチテキスト画像
+    # 投稿リード本文は画面の先頭に置く
     lead_blog = _lead_blog_content(post)
     if lead_blog is not None:
-        contents.append(lead_blog)
+        contents.insert(0, lead_blog)
 
     for content in contents:
         if not isinstance(content, dict):
@@ -147,7 +147,7 @@ def _lead_blog_content(post: dict[str, Any]) -> dict[str, Any] | None:
     if isinstance(raw, str) and raw.strip():
         return {
             "id": "post-body",
-            "title": "post-body",
+            "title": "",
             "category": "blog",
             "comment": raw,
             "visible_status": "visible",

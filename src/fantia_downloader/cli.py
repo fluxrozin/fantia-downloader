@@ -551,14 +551,17 @@ def main(argv: list[str] | None = None) -> int:
                         check_remote_meta=check_remote_meta,
                     )
 
-                    for target in targets:
-                        _run_target(
-                            downloader,
-                            client,
-                            target,
-                            limit=args.limit,
-                            max_pages=max_pages,
-                        )
+                    try:
+                        for target in targets:
+                            _run_target(
+                                downloader,
+                                client,
+                                target,
+                                limit=args.limit,
+                                max_pages=max_pages,
+                            )
+                    finally:
+                        downloader.write_viewers()
 
                     downloader.plan.log_summary()
                     stats = downloader.stats

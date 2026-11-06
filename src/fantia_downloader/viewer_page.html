@@ -1,0 +1,1425 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>__PAGE_TITLE__</title>
+<style>
+  :root {
+    --bg: #f6f5f2;
+    --surface: #ffffff;
+    --ink: #1c1b19;
+    --muted: #6f6a62;
+    --line: #e4dfd6;
+    --accent: #c4552a;
+    --cover: #eceae4;
+    --shadow: 0 1px 2px rgba(28, 27, 25, 0.06);
+    --row-h: 72px;
+    --head-h: 36px;
+    --sans: "Yu Gothic UI", "Hiragino Sans", "Segoe UI", sans-serif;
+    --serif: "Yu Mincho", "YuMincho", "Hiragino Mincho ProN", serif;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    height: 100vh;
+    height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.5;
+  }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 16px 28px;
+    padding: 18px 28px 14px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    box-shadow: var(--shadow);
+  }
+  .eyebrow {
+    margin: 0 0 2px;
+    color: var(--muted);
+    font-size: 11px;
+    letter-spacing: 0.16em;
+  }
+  .brand-row { display: flex; align-items: baseline; gap: 12px; }
+  h1 {
+    margin: 0;
+    font-family: var(--serif);
+    font-size: 28px;
+    font-weight: 500;
+    line-height: 1.25;
+  }
+  #club-stats { margin: 0; color: var(--muted); font-size: 13px; }
+  search { margin-left: auto; min-width: min(100%, 280px); }
+  search label { display: block; margin-bottom: 4px; color: var(--muted); font-size: 12px; }
+  input[type="search"] {
+    width: 100%;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    border-radius: 999px;
+    padding: 8px 14px;
+  }
+  #hit-count { margin: 4px 2px 0; color: var(--muted); font-size: 12px; text-align: right; }
+  .shell {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 320px minmax(0, 1fr);
+  }
+  nav[aria-label="投稿一覧"] {
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: #fbfaf7;
+    border-right: 1px solid var(--line);
+  }
+  .nav-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+  }
+  #month-label { margin: 0; color: var(--accent); font-size: 13px; }
+  .jump { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+  select {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 2px;
+    padding: 4px 6px;
+  }
+  #scroller { flex: 1; overflow: auto; overscroll-behavior: contain; }
+  #list-empty { margin: 0; padding: 24px 16px; color: var(--muted); }
+  #spacer { position: relative; width: 100%; }
+  #rows { position: absolute; top: 0; left: 0; right: 0; }
+  .row {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: var(--row-h);
+    display: grid;
+    grid-template-columns: 56px minmax(0, 1fr);
+    gap: 12px;
+    align-items: center;
+    width: 100%;
+    padding: 8px 12px;
+    border: 0;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+  }
+  .month-head {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: var(--head-h);
+    margin: 0;
+    padding: 12px 12px 0;
+    color: var(--accent);
+    font-size: 13px;
+    font-weight: 600;
+    background: var(--bg);
+    border-bottom: 1px solid var(--line);
+  }
+  .row:hover { background: rgba(255, 255, 255, 0.72); }
+  .row.is-selected { background: var(--surface); box-shadow: inset 2px 0 0 var(--accent); }
+  .cover {
+    position: relative;
+    width: 56px;
+    height: 56px;
+    border-radius: 2px;
+    overflow: hidden;
+    background: var(--cover);
+  }
+  .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .play {
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #fff;
+    font-size: 9px;
+    line-height: 18px;
+    text-align: center;
+  }
+  .title-line {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    min-width: 0;
+    margin: 0 0 6px;
+  }
+  .title-line h2 { margin: 0; min-width: 0; }
+  .post-id {
+    flex: none;
+    margin: 0;
+    color: var(--muted);
+    font-size: 12px;
+    letter-spacing: 0.04em;
+    font-variant-numeric: tabular-nums;
+    text-decoration: none;
+  }
+  a.post-id:hover { text-decoration: underline; }
+  .hero-copy .post-id { color: rgba(247, 244, 238, 0.82); pointer-events: auto; }
+  .row .title-line { margin: 0; gap: 8px; }
+  .complete {
+    flex: none;
+    margin: 0;
+    padding: 1px 7px;
+    border: 1px solid var(--accent);
+    border-radius: 999px;
+    color: var(--accent);
+    font-size: 10px;
+    letter-spacing: 0.06em;
+  }
+  .hero-copy .complete { color: #f7f4ee; border-color: rgba(247, 244, 238, 0.72); }
+  .row .complete { font-size: 9px; padding: 0 5px; }
+  .row .post-id { font-size: 11px; }
+  .row .title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: 14px;
+  }
+  .sub-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .row .sub-line { margin-top: 2px; }
+  .row .sub {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  main { min-height: 0; overflow: auto; background: var(--bg); }
+  .empty, .loading { margin: 0; padding: 32px; color: var(--muted); }
+  .hero {
+    position: relative;
+    height: min(360px, 46vh);
+    min-height: 220px;
+    background: var(--cover);
+  }
+  .hero-hit {
+    position: absolute;
+    inset: 0;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    cursor: zoom-in;
+  }
+  .hero-hit img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .hero-copy, .plain-head { padding: 28px 32px 8px; }
+  .hero-copy {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 64px 32px 22px;
+    pointer-events: none;
+    color: #f7f4ee;
+    background: linear-gradient(transparent, rgba(28, 27, 25, 0.62));
+  }
+  .hero-copy h2, .plain-head h2 {
+    font-family: var(--serif);
+    font-size: 32px;
+    font-weight: 500;
+    line-height: 1.25;
+  }
+  .hero-copy h2 { pointer-events: auto; }
+  .hero-copy p, .plain-head p { margin: 0; font-size: 13px; }
+  .plain-head p { color: var(--muted); }
+  .content { max-width: 1040px; padding: 8px 32px 8px; }
+  .content-label {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    margin: 18px 0 12px;
+  }
+  .content-id {
+    margin: 0;
+    color: var(--muted);
+    font-size: 12px;
+    letter-spacing: 0.04em;
+    font-variant-numeric: tabular-nums;
+  }
+  .content h3 { margin: 0; font-size: 15px; font-weight: 600; }
+  .prose { max-width: 68ch; font-size: 16px; line-height: 1.85; }
+  .prose p { white-space: pre-wrap; margin: 0 0 1em; }
+  .prose figure { margin: 0 0 1em; }
+  .prose img { max-width: 100%; height: auto; border-radius: 2px; cursor: zoom-in; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    gap: 8px;
+    margin: 0 0 16px;
+  }
+  .tile {
+    position: relative;
+    aspect-ratio: 1;
+    border: 0;
+    padding: 0;
+    border-radius: 2px;
+    overflow: hidden;
+    background: var(--cover);
+    cursor: zoom-in;
+  }
+  .tile.is-video { cursor: pointer; }
+  .inline-video {
+    position: relative;
+    display: block;
+    max-width: 100%;
+    border: 0;
+    padding: 0;
+    background: var(--cover);
+    cursor: pointer;
+  }
+  .inline-video img { max-width: 100%; height: auto; display: block; }
+  .inline-video .play { width: 36px; height: 36px; line-height: 36px; font-size: 14px; right: 12px; bottom: 12px; }
+  .tile img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: filter 160ms ease;
+  }
+  .tile:hover img { filter: brightness(1.05); }
+  .grid-window { max-height: 70vh; overflow: auto; margin: 0 0 16px; }
+  .grid-spacer { position: relative; }
+  .grid-abs { position: absolute; top: 0; left: 0; margin: 0; }
+  .player {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 220px;
+    gap: 12px;
+    align-items: start;
+    margin: 4px 0 20px;
+  }
+  .stage {
+    position: relative;
+    background: #1c1b19;
+    border-radius: 2px;
+    aspect-ratio: 16 / 9;
+  }
+  .stage video { width: 100%; height: 100%; object-fit: contain; background: #1c1b19; display: block; }
+  .stage.is-failed video { visibility: hidden; }
+  .fallback {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    align-content: center;
+    gap: 8px;
+    margin: 0;
+    padding: 16px;
+    background: #1c1b19;
+    color: #f7f4ee;
+    text-align: center;
+  }
+  .fallback a { color: #f7f4ee; }
+  .side { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .clips {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    max-height: 280px;
+    overflow: auto;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 2px;
+  }
+  .clips button {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    padding: 10px 12px;
+  }
+  .clips button.is-current { background: var(--surface); box-shadow: inset 2px 0 0 var(--accent); }
+  .theater-btn, .file-card a, .text-btn {
+    color: var(--accent);
+  }
+  .theater-btn {
+    align-self: start;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 6px 12px;
+    box-shadow: var(--shadow);
+  }
+  .text-btn {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .clip-links { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 0 0 12px; }
+  .file-card {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 2px 12px;
+    align-items: center;
+    margin: 8px 0;
+    padding: 14px 16px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 2px;
+    box-shadow: var(--shadow);
+  }
+  .ext {
+    grid-row: 1 / -1;
+    min-width: 56px;
+    padding: 8px 6px;
+    border: 1px solid var(--line);
+    color: var(--accent);
+    font-size: 12px;
+    letter-spacing: 0.06em;
+    text-align: center;
+  }
+  .file-card p { margin: 0; }
+  .file-card .name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .file-card .note, .file-card .size { color: var(--muted); font-size: 13px; }
+  .skipped, .expired-note { margin: 8px 0 28px; color: var(--muted); font-size: 13px; }
+  .skipped { padding: 0 32px; }
+  .expired-note { margin-top: 0; }
+  dialog { border: 0; padding: 0; background: transparent; overflow: visible; }
+  dialog::backdrop { background: rgba(28, 27, 25, 0.72); }
+  #theater {
+    width: min(1120px, calc(100vw - 48px));
+    max-width: none;
+    --plyr-color-main: #c4552a;
+    --plyr-video-background: #1c1b19;
+  }
+  #theater.is-failed { width: min(720px, calc(100vw - 48px)); }
+  .th { display: grid; justify-items: center; gap: 12px; }
+  #theater .plyr { max-width: 100%; }
+  #theater.is-failed .plyr { display: none; }
+  #theater-fallback {
+    position: relative;
+    width: min(720px, 100%);
+    aspect-ratio: 16 / 9;
+  }
+  #th-close {
+    background: transparent;
+    color: #f7f4ee;
+    border: 1px solid rgba(247, 244, 238, 0.45);
+    border-radius: 999px;
+    padding: 6px 12px;
+  }
+  @media (max-width: 859px) {
+    header { padding: 16px; }
+    search { margin-left: 0; width: 100%; }
+    .shell { grid-template-columns: 1fr; grid-template-rows: 40vh minmax(0, 1fr); }
+    nav[aria-label="投稿一覧"] { border-right: 0; border-bottom: 1px solid var(--line); }
+    .hero-copy, .plain-head, .content, .skipped { padding-left: 16px; padding-right: 16px; }
+    .player { grid-template-columns: 1fr; }
+    .clips { max-height: 180px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .tile img { transition: none; }
+  }
+</style>
+<link rel="stylesheet" href="viewer/vendor/viewer.min.css">
+<link rel="stylesheet" href="viewer/vendor/plyr.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <p class="eyebrow">ローカルアーカイブ</p>
+    <div class="brand-row">
+      <h1 id="club-name"></h1>
+      <p id="club-stats"></p>
+    </div>
+  </div>
+  <search>
+    <label for="q">検索</label>
+    <input id="q" type="search" placeholder="タイトル・本文" autocomplete="off" spellcheck="false">
+    <p id="hit-count"></p>
+  </search>
+</header>
+<div class="shell">
+  <nav aria-label="投稿一覧">
+    <div class="nav-bar">
+      <p id="month-label"></p>
+      <label class="jump">年月
+        <select id="month-jump" aria-label="年月へ移動"></select>
+      </label>
+    </div>
+    <div id="scroller" tabindex="0">
+      <p id="list-empty" hidden>一致する投稿がない</p>
+      <div id="spacer"><div id="rows"></div></div>
+    </div>
+  </nav>
+  <main id="detail"></main>
+</div>
+<dialog id="theater" aria-label="動画">
+  <div class="th">
+    <video id="theater-video" playsinline preload="none"></video>
+    <p id="theater-fallback" class="fallback" hidden>
+      <span>この形式はブラウザでは再生できない</span>
+      <a id="theater-open">ファイルを開く</a>
+    </p>
+    <button type="button" id="th-close">閉じる</button>
+  </div>
+</dialog>
+<template id="head-tpl"><p class="month-head"></p></template>
+<template id="row-tpl"><div class="row" role="button"><span class="cover"><img alt="" width="56" height="56" decoding="async"><span class="play" hidden>▶</span></span><span class="meta"><span class="title-line"><span class="post-id"></span><span class="title"></span></span><span class="sub-line"><span class="sub"></span><span class="complete" hidden>complete</span></span></span></div></template>
+<div id="sprite-plyr" hidden>__PLYR_SPRITE__</div>
+<script id="catalog" type="application/json">__CATALOG_JSON__</script>
+<script src="viewer/vendor/viewer.min.js"></script>
+<script src="viewer/vendor/plyr.min.js"></script>
+<script>
+(() => {
+  "use strict";
+  const ROW_H = 72;
+  const HEAD_H = 36;
+  const CATALOG = JSON.parse(document.getElementById("catalog").textContent);
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const q = document.getElementById("q");
+  const hit = document.getElementById("hit-count");
+  const scroller = document.getElementById("scroller");
+  const spacer = document.getElementById("spacer");
+  const rows = document.getElementById("rows");
+  const listEmpty = document.getElementById("list-empty");
+  const monthLabel = document.getElementById("month-label");
+  const monthSelect = document.getElementById("month-jump");
+  const detail = document.getElementById("detail");
+  const theater = document.getElementById("theater");
+  const rowTemplate = document.getElementById("row-tpl");
+  const headTemplate = document.getElementById("head-tpl");
+  const state = {
+    filtered: [],
+    layout: [],
+    offsets: [],
+    selectedId: null,
+    cache: new Map(),
+    loading: new Map(),
+    seq: 0,
+    images: [],
+    clip: null,
+    viewer: null,
+    player: null,
+    galleryObservers: [],
+    rowEls: new Map(),
+    headEls: new Map(),
+    thReturn: null,
+  };
+  let paintQueued = false;
+
+  const tileObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const img = entry.target.querySelector("img");
+      if (!img || !img.dataset.src) continue;
+      if (entry.isIntersecting) img.src = img.dataset.src;
+      else img.removeAttribute("src");
+    }
+  }, { rootMargin: "300px" });
+
+  document.getElementById("club-name").textContent = CATALOG.fanclub_name || ("ファンクラブ " + CATALOG.fanclub_id);
+  document.getElementById("club-stats").textContent = CATALOG.posts.length.toLocaleString("ja-JP") + "投稿";
+  document.title = (CATALOG.fanclub_name || "Fantia") + " · Fantia";
+
+  const WEEKDAY = { Sun: "日", Mon: "月", Tue: "火", Wed: "水", Thu: "木", Fri: "金", Sat: "土" };
+  const PLACEHOLDER =
+    "data:image/svg+xml," +
+    encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 56 56">' +
+      '<rect width="56" height="56" fill="#eceae4"/>' +
+      '<rect x="14" y="16" width="28" height="22" rx="1" fill="none" stroke="#a39e93" stroke-width="1.5"/>' +
+      '<circle cx="22" cy="23" r="2.2" fill="#a39e93"/>' +
+      '<path d="M16 34l8-7 6 5 4-3 6 5" fill="none" stroke="#a39e93" stroke-width="1.5" stroke-linejoin="round"/>' +
+      "</svg>"
+    );
+
+  function jstParts(value) {
+    if (!value) return null;
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return null;
+    const map = {};
+    for (const part of new Intl.DateTimeFormat("en-US", {
+      timeZone: "Asia/Tokyo",
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      weekday: "short",
+    }).formatToParts(date)) {
+      map[part.type] = part.value;
+    }
+    return {
+      year: map.year,
+      month: Number(map.month),
+      day: Number(map.day),
+      weekday: WEEKDAY[map.weekday] || map.weekday,
+    };
+  }
+
+  function monthKey(postedAt) {
+    const parts = jstParts(postedAt);
+    if (!parts) return "";
+    return parts.year + "-" + String(parts.month).padStart(2, "0");
+  }
+
+  function monthText(key) {
+    if (!key) return "日付なし";
+    return key.slice(0, 4) + "年" + String(Number(key.slice(5))) + "月";
+  }
+
+  function monthMenuText(key) {
+    if (!key) return "日付なし";
+    return key.slice(0, 4) + "年" + key.slice(5, 7) + "月";
+  }
+
+  function formatDate(value) {
+    const parts = jstParts(value);
+    if (!parts) return "";
+    return parts.year + "年" + parts.month + "月" + parts.day + "日(" + parts.weekday + ")";
+  }
+
+  function statLineBlock(counts, post) {
+    const line = document.createElement("div");
+    line.className = "sub-line";
+    const sub = document.createElement("p");
+    sub.textContent = statLine(counts.images, counts.videos, post.posted_at, post.skipped);
+    line.append(sub);
+    if (post.complete) line.append(completeMark());
+    return line;
+  }
+
+  function statLine(images, videos, postedAt, skipped) {
+    const bits = [];
+    const date = formatDate(postedAt);
+    if (date) bits.push(date);
+    if (skipped && skipped.expired) bits.push("期限切れ " + skipped.expired);
+    if (images) bits.push("画像 " + images);
+    if (videos) bits.push("動画 " + videos);
+    return bits.join(" · ");
+  }
+
+  function formatBytes(size) {
+    if (size == null) return "";
+    if (size < 1024) return size + " B";
+    if (size < 1024 * 1024) return (size / 1024).toFixed(1) + " KB";
+    return (size / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  function extOf(name) {
+    const index = name.lastIndexOf(".");
+    return index >= 0 ? name.slice(index + 1).toUpperCase() : "FILE";
+  }
+
+  function requestPaint() {
+    if (paintQueued) return;
+    paintQueued = true;
+    requestAnimationFrame(() => {
+      paintQueued = false;
+      paint();
+    });
+  }
+
+  function resetRows() {
+    for (const el of state.rowEls.values()) {
+      const img = el.querySelector("img");
+      img.removeAttribute("src");
+    }
+    state.rowEls.clear();
+    state.headEls.clear();
+    rows.replaceChildren();
+  }
+
+  function buildLayout() {
+    const items = [];
+    const offsets = [];
+    let top = 0;
+    let lastKey = null;
+    for (let index = 0; index < state.filtered.length; index += 1) {
+      const key = monthKey(state.filtered[index].posted_at);
+      if (key !== lastKey) {
+        items.push({ kind: "head", key, top, height: HEAD_H });
+        top += HEAD_H;
+        lastKey = key;
+      }
+      offsets[index] = top;
+      items.push({ kind: "row", index, top, height: ROW_H });
+      top += ROW_H;
+    }
+    state.layout = items;
+    state.offsets = offsets;
+    state.layoutHeight = top;
+  }
+
+  function layoutStart(edge) {
+    const items = state.layout;
+    let lo = 0;
+    let hi = items.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (items[mid].top + items[mid].height <= edge) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  function itemAt(scrollTop) {
+    const items = state.layout;
+    if (!items.length) return null;
+    let lo = 0;
+    let hi = items.length - 1;
+    let found = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (items[mid].top <= scrollTop) {
+        found = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return items[found];
+  }
+
+  function applyFilter() {
+    const query = q.value.trim().toLocaleLowerCase();
+    state.filtered = query
+      ? CATALOG.posts.filter((post) =>
+          (post.id || "").toLowerCase().includes(query) ||
+          (post.title || "").toLocaleLowerCase().includes(query) ||
+          (post.snippet || "").toLocaleLowerCase().includes(query))
+      : CATALOG.posts.slice();
+    hit.textContent = state.filtered.length.toLocaleString("ja-JP") + " / " + CATALOG.posts.length.toLocaleString("ja-JP");
+    buildLayout();
+    resetRows();
+    fillMonths();
+    requestPaint();
+  }
+
+  function fillMonths() {
+    const current = monthSelect.value;
+    const seen = new Set();
+    monthSelect.replaceChildren();
+    for (const post of state.filtered) {
+      const key = monthKey(post.posted_at);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const option = document.createElement("option");
+      option.value = key;
+      option.textContent = monthMenuText(key);
+      monthSelect.append(option);
+    }
+    if (seen.has(current)) monthSelect.value = current;
+  }
+
+  function bindRow(el, index) {
+    const post = state.filtered[index];
+    el.dataset.index = String(index);
+    el.classList.toggle("is-selected", post.id === state.selectedId);
+    el.setAttribute("aria-current", post.id === state.selectedId ? "true" : "false");
+    el.querySelector(".post-id").textContent = post.id || "";
+    el.querySelector(".complete").hidden = !post.complete;
+    el.querySelector(".title").textContent = post.title || "無題";
+    el.querySelector(".sub").textContent = formatDate(post.posted_at);
+    const img = el.querySelector("img");
+    const cover = post.cover || PLACEHOLDER;
+    if (img.dataset.current !== cover) {
+      img.dataset.current = cover;
+      img.src = cover;
+    }
+    el.querySelector(".play").hidden = !post.video_cover;
+    el.onclick = () => selectPost(post.id, false);
+    el.style.transform = "translateY(" + state.offsets[index] + "px)";
+  }
+
+  function bindHead(el, item) {
+    el.textContent = monthText(item.key);
+    el.style.transform = "translateY(" + item.top + "px)";
+  }
+
+  function paint() {
+    const total = state.filtered.length;
+    spacer.style.height = (state.layoutHeight || 0) + "px";
+    listEmpty.hidden = total !== 0;
+    if (!total) {
+      monthLabel.textContent = "該当なし";
+      resetRows();
+      return;
+    }
+    const scrollTop = scroller.scrollTop;
+    const view = scroller.clientHeight || ROW_H;
+    const start = layoutStart(scrollTop - ROW_H * 4);
+    let end = start;
+    const limit = scrollTop + view + ROW_H * 4;
+    while (end < state.layout.length && state.layout[end].top < limit) end += 1;
+    const rowWanted = new Set();
+    const headWanted = new Set();
+    for (let index = start; index < end; index += 1) {
+      const item = state.layout[index];
+      if (item.kind === "row") rowWanted.add(item.index);
+      else headWanted.add(index);
+    }
+    for (const [index, el] of state.rowEls) {
+      if (rowWanted.has(index)) continue;
+      el.querySelector("img").removeAttribute("src");
+      el.remove();
+      state.rowEls.delete(index);
+    }
+    for (const [index, el] of state.headEls) {
+      if (headWanted.has(index)) continue;
+      el.remove();
+      state.headEls.delete(index);
+    }
+    for (let index = start; index < end; index += 1) {
+      const item = state.layout[index];
+      if (item.kind === "head") {
+        let el = state.headEls.get(index);
+        if (!el) {
+          el = headTemplate.content.firstElementChild.cloneNode(true);
+          state.headEls.set(index, el);
+          rows.append(el);
+        }
+        bindHead(el, item);
+        continue;
+      }
+      let el = state.rowEls.get(item.index);
+      if (!el) {
+        el = rowTemplate.content.firstElementChild.cloneNode(true);
+        state.rowEls.set(item.index, el);
+        rows.append(el);
+      }
+      bindRow(el, item.index);
+    }
+    const current = itemAt(scrollTop);
+    const key = current && current.kind === "head"
+      ? current.key
+      : monthKey(state.filtered[current ? current.index : 0].posted_at);
+    monthLabel.textContent = monthText(key);
+    if (monthSelect.value !== key && [...monthSelect.options].some((opt) => opt.value === key)) {
+      monthSelect.value = key;
+    }
+  }
+
+  function ensureVisible(index) {
+    const top = state.offsets[index] || 0;
+    const bottom = top + ROW_H;
+    if (top < scroller.scrollTop) scroller.scrollTop = top;
+    else if (bottom > scroller.scrollTop + scroller.clientHeight) {
+      scroller.scrollTop = bottom - scroller.clientHeight;
+    }
+  }
+
+  function selectPost(id, fromHash) {
+    const changed = state.selectedId !== id;
+    state.selectedId = id;
+    if (!fromHash) {
+      const next = "#post_" + id;
+      if (location.hash !== next) history.replaceState(null, "", next);
+    }
+    requestPaint();
+    if (changed) showDetail(id);
+  }
+
+  function reveal(id) {
+    if (state.filtered.some((post) => post.id === id)) {
+      const idx = state.filtered.findIndex((post) => post.id === id);
+      ensureVisible(idx);
+      return;
+    }
+    q.value = "";
+    applyFilter();
+    const idx = state.filtered.findIndex((post) => post.id === id);
+    if (idx >= 0) scroller.scrollTop = state.offsets[idx] || 0;
+  }
+
+  function openFromHash() {
+    const match = /^#post_(\d+)$/.exec(location.hash);
+    if (match && CATALOG.posts.some((post) => post.id === match[1])) {
+      reveal(match[1]);
+      selectPost(match[1], true);
+      return;
+    }
+    if (state.filtered.length) selectPost(state.filtered[0].id, false);
+    else showNoPost();
+  }
+
+  function showNoPost() {
+    detail.replaceChildren();
+    const p = document.createElement("p");
+    p.className = "empty";
+    p.textContent = CATALOG.posts.length ? "一致する投稿がない" : "表示できる投稿がない";
+    detail.append(p);
+  }
+
+  function loadPost(id) {
+    if (state.cache.has(id)) return Promise.resolve(state.cache.get(id));
+    const pending = state.loading.get(id);
+    if (pending) return pending;
+    const promise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "viewer/post_" + id + ".js";
+      script.onload = () => {
+        const data = window.__POSTS && window.__POSTS[id];
+        if (!data) reject(new Error("empty"));
+        else {
+          state.cache.set(id, data);
+          resolve(data);
+        }
+      };
+      script.onerror = () => reject(new Error("load"));
+      document.body.appendChild(script);
+    }).catch((error) => {
+      state.loading.delete(id);
+      throw error;
+    });
+    state.loading.set(id, promise);
+    return promise;
+  }
+
+  function showDetail(id) {
+    const seq = ++state.seq;
+    detail.scrollTop = 0;
+    detail.replaceChildren();
+    const loading = document.createElement("p");
+    loading.className = "loading";
+    loading.textContent = "読み込み中";
+    detail.append(loading);
+    loadPost(id).then((data) => {
+      if (seq !== state.seq) return;
+      renderDetail(data);
+    }).catch(() => {
+      if (seq !== state.seq) return;
+      detail.replaceChildren();
+      const p = document.createElement("p");
+      p.className = "empty";
+      p.textContent = "この投稿を開けなかった";
+      detail.append(p);
+    });
+  }
+
+  function countMedia(post) {
+    let images = 0;
+    let videos = 0;
+    for (const content of post.contents || []) {
+      for (const file of content.files || []) {
+        if (file.kind === "image") images += 1;
+        else if (file.kind === "video" || file.kind === "video_try" || file.kind === "video_external") videos += 1;
+      }
+    }
+    return { images, videos };
+  }
+
+  function indexImages(post) {
+    state.images = [];
+    for (const content of post.contents || []) {
+      for (const file of content.files || []) {
+        if (file.kind !== "image") continue;
+        file.index = state.images.length;
+        state.images.push(file);
+      }
+    }
+  }
+
+  function firstImage(post) {
+    for (const content of post.contents || []) {
+      for (const file of content.files || []) {
+        if (file.kind === "image") return file;
+      }
+    }
+    return null;
+  }
+
+  function releaseDetailObservers() {
+    tileObserver.disconnect();
+    for (const observer of state.galleryObservers) observer.disconnect();
+    state.galleryObservers = [];
+  }
+
+  function renderDetail(post) {
+    releaseDetailObservers();
+    if (theater.open) theater.close();
+    destroyLightbox();
+    state.clip = null;
+    state.images = [];
+    detail.replaceChildren();
+    detail.scrollTop = 0;
+
+    const counts = countMedia(post);
+    indexImages(post);
+    const hero = firstImage(post);
+    if (hero) {
+      const figure = document.createElement("div");
+      figure.className = "hero";
+      const hit = document.createElement("button");
+      hit.type = "button";
+      hit.className = "hero-hit";
+      hit.setAttribute("aria-label", (post.title || "無題") + " を拡大");
+      hit.addEventListener("click", () => openLightbox(hero.index));
+      const img = document.createElement("img");
+      img.alt = "";
+      img.src = hero.thumb || hero.href;
+      hit.append(img);
+      const copy = document.createElement("div");
+      copy.className = "hero-copy";
+      copy.append(postTitleLine(post), statLineBlock(counts, post));
+      figure.append(hit, copy);
+      detail.append(figure);
+    } else {
+      const head = document.createElement("div");
+      head.className = "plain-head";
+      head.append(postTitleLine(post), statLineBlock(counts, post));
+      detail.append(head);
+    }
+
+    for (const content of post.contents || []) {
+      const section = document.createElement("section");
+      section.className = "content";
+      appendContentHead(section, content);
+      const referenced = referencedImageIds(content.text);
+      const tiles = (content.files || []).filter((file) => {
+        if (file.kind !== "image" && !isVideo(file.kind)) return false;
+        if (content.category === "blog" && referenced.has(String(file.file_id))) return false;
+        return true;
+      });
+      if (tiles.length) {
+        const host = document.createElement("div");
+        section.append(host);
+        mountGallery(host, tiles);
+      }
+      for (const file of content.files || []) {
+        if (file.kind === "file") section.append(fileCard(file));
+      }
+      if (content.text) section.append(renderProse(content));
+      if (section.childNodes.length) detail.append(section);
+    }
+
+    for (const section of renderExpired(post)) detail.append(section);
+    const skipped = renderSkipped(post.skipped);
+    if (skipped) detail.append(skipped);
+  }
+
+  function referencedImageIds(text) {
+    const ids = new Set();
+    const re = /\[image:([^\]]+)\]/g;
+    let match;
+    while ((match = re.exec(text || "")) !== null) ids.add(match[1]);
+    return ids;
+  }
+
+  function isVideo(kind) {
+    return kind === "video" || kind === "video_try" || kind === "video_external";
+  }
+
+  function fileCard(file) {
+    const card = document.createElement("article");
+    card.className = "file-card";
+    const ext = document.createElement("span");
+    ext.className = "ext";
+    ext.textContent = extOf(file.name);
+    const name = document.createElement("p");
+    name.className = "name";
+    name.textContent = file.name;
+    const size = document.createElement("p");
+    size.className = "size";
+    size.textContent = formatBytes(file.bytes);
+    card.append(ext, name, size);
+    const link = document.createElement("a");
+    link.href = file.href;
+    link.textContent = "ファイルを開く";
+    card.append(link);
+    return card;
+  }
+
+  function renderProse(content) {
+    const wrap = document.createElement("div");
+    wrap.className = "prose";
+    const byId = new Map();
+    for (const file of content.files || []) byId.set(String(file.file_id), file);
+    const text = content.text || "";
+    const re = /\[image:([^\]]+)\]/g;
+    let last = 0;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      appendProseText(wrap, text.slice(last, match.index));
+      const file = byId.get(match[1]);
+      if (file && file.kind === "image") {
+        const figure = document.createElement("figure");
+        const img = document.createElement("img");
+        img.src = file.thumb || file.href;
+        img.alt = "";
+        img.addEventListener("click", () => openLightbox(file.index));
+        figure.append(img);
+        wrap.append(figure);
+      } else if (file && isVideo(file.kind)) {
+        const figure = document.createElement("figure");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "inline-video";
+        const img = document.createElement("img");
+        img.src = file.thumb || PLACEHOLDER;
+        img.alt = "";
+        const badge = document.createElement("span");
+        badge.className = "play";
+        badge.textContent = "▶";
+        badge.setAttribute("aria-hidden", "true");
+        button.append(img, badge);
+        button.addEventListener("click", () => openVideo(file));
+        figure.append(button);
+        wrap.append(figure);
+      }
+      last = match.index + match[0].length;
+    }
+    appendProseText(wrap, text.slice(last));
+    return wrap;
+  }
+
+  function appendProseText(wrap, chunk) {
+    if (!chunk) return;
+    const p = document.createElement("p");
+    p.textContent = chunk;
+    wrap.append(p);
+  }
+
+  function postUrl(id) {
+    return "https://fantia.jp/posts/" + encodeURIComponent(id || "");
+  }
+
+  function postTitleLine(post) {
+    const line = document.createElement("div");
+    line.className = "title-line";
+    const id = document.createElement("a");
+    id.className = "post-id";
+    id.href = postUrl(post.id);
+    id.target = "_blank";
+    id.rel = "noopener noreferrer";
+    id.textContent = post.id || "";
+    const title = document.createElement("h2");
+    title.textContent = post.title || "無題";
+    line.append(id, title);
+    return line;
+  }
+
+  function completeMark() {
+    const mark = document.createElement("span");
+    mark.className = "complete";
+    mark.textContent = "complete";
+    return mark;
+  }
+
+  function appendContentHead(section, content) {
+    const id = String(content.content_id || "");
+    const title = content.title && content.title !== "post-body" ? content.title : "";
+    const showId = id && id !== "post-body";
+    if (!showId && !title) return;
+    const head = document.createElement("div");
+    head.className = "content-label";
+    if (showId) {
+      const label = document.createElement("p");
+      label.className = "content-id";
+      label.textContent = id;
+      head.append(label);
+    }
+    if (title) {
+      const heading = document.createElement("h3");
+      heading.textContent = title;
+      head.append(heading);
+    }
+    section.append(head);
+  }
+
+  function renderExpired(post) {
+    const present = new Set((post.contents || []).map((content) => String(content.content_id)));
+    const items = ((post.skipped && post.skipped.items) || []).filter((item) => {
+      const id = String(item.content_id || "");
+      return item.kind === "expired" && id && id !== "post-body" && !present.has(id);
+    });
+    const sections = [];
+    for (const item of items) {
+      const section = document.createElement("section");
+      section.className = "content";
+      appendContentHead(section, {
+        content_id: item.content_id,
+        title: item.title || "",
+      });
+      const note = document.createElement("p");
+      note.className = "expired-note";
+      note.textContent = "期限切れ";
+      section.append(note);
+      sections.push(section);
+    }
+    return sections;
+  }
+
+  function renderSkipped(skipped) {
+    if (!skipped) return null;
+    const labels = { locked: "権限不足", unknown: "不明" };
+    const parts = [];
+    for (const kind of ["locked", "unknown"]) {
+      if (!skipped[kind]) continue;
+      const ids = (skipped.items || [])
+        .filter((item) => item.kind === kind && item.content_id && item.content_id !== "post-body")
+        .map((item) => item.content_id);
+      let text = labels[kind] + " " + skipped[kind];
+      if (ids.length) text += " · " + ids.join(", ");
+      parts.push(text);
+    }
+    if (!parts.length) return null;
+    const p = document.createElement("p");
+    p.className = "skipped";
+    p.textContent = parts.join(" · ");
+    return p;
+  }
+
+  function makeTile(file, eager) {
+    const video = isVideo(file.kind);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = video ? "tile is-video" : "tile";
+    button.addEventListener("click", () => {
+      if (video) openVideo(file);
+      else openLightbox(file.index);
+    });
+    const img = document.createElement("img");
+    img.alt = "";
+    img.decoding = "async";
+    img.dataset.src = video ? (file.thumb || PLACEHOLDER) : (file.thumb || file.href);
+    if (eager) img.src = img.dataset.src;
+    button.append(img);
+    if (video) {
+      const badge = document.createElement("span");
+      badge.className = "play";
+      badge.textContent = "▶";
+      badge.setAttribute("aria-hidden", "true");
+      button.append(badge);
+    }
+    return button;
+  }
+
+  function mountGallery(host, images) {
+    if (images.length <= 80) {
+      const grid = document.createElement("div");
+      grid.className = "grid";
+      for (const file of images) {
+        const tile = makeTile(file, false);
+        grid.append(tile);
+        tileObserver.observe(tile);
+      }
+      host.append(grid);
+      return;
+    }
+    const windowEl = document.createElement("div");
+    windowEl.className = "grid-window";
+    const spacerEl = document.createElement("div");
+    spacerEl.className = "grid-spacer";
+    const grid = document.createElement("div");
+    grid.className = "grid grid-abs";
+    spacerEl.append(grid);
+    windowEl.append(spacerEl);
+    host.append(windowEl);
+    const gap = 8;
+    const minTile = 160;
+    function layout() {
+      const width = windowEl.clientWidth || 640;
+      const cols = Math.max(1, Math.floor((width + gap) / (minTile + gap)));
+      const tile = Math.max(1, Math.floor((width - gap * (cols - 1)) / cols));
+      const rowH = tile + gap;
+      const rowCount = Math.ceil(images.length / cols);
+      spacerEl.style.height = Math.max(0, rowCount * rowH - gap) + "px";
+      const startRow = Math.max(0, Math.floor(windowEl.scrollTop / rowH) - 1);
+      const visRows = Math.ceil((windowEl.clientHeight || 480) / rowH) + 3;
+      const endRow = Math.min(rowCount, startRow + visRows);
+      const start = startRow * cols;
+      const end = Math.min(images.length, endRow * cols);
+      grid.style.gridTemplateColumns = "repeat(" + cols + ", " + tile + "px)";
+      grid.style.top = (startRow * rowH) + "px";
+      grid.replaceChildren();
+      for (let index = start; index < end; index += 1) grid.append(makeTile(images[index], true));
+    }
+    windowEl.addEventListener("scroll", layout, { passive: true });
+    const observer = new ResizeObserver(layout);
+    observer.observe(windowEl);
+    state.galleryObservers.push(observer);
+    layout();
+  }
+
+  function imageCaption(file) {
+    const bits = [];
+    if (file.name) bits.push(file.name);
+    const size = formatBytes(file.bytes);
+    if (size) bits.push(size);
+    if (file.width && file.height) bits.push(file.width + " × " + file.height);
+    return bits.join(" · ");
+  }
+
+  function destroyLightbox() {
+    const current = state.viewer;
+    state.viewer = null;
+    if (current) current.destroy();
+    const host = document.getElementById("image-gallery");
+    if (host) host.remove();
+  }
+
+  function openLightbox(index) {
+    if (index == null || !state.images[index]) return;
+    destroyLightbox();
+    const host = document.createElement("div");
+    host.id = "image-gallery";
+    host.hidden = true;
+    for (const file of state.images) {
+      const img = document.createElement("img");
+      img.src = file.thumb || file.href;
+      img.dataset.full = file.href;
+      img.alt = imageCaption(file);
+      host.append(img);
+    }
+    document.body.append(host);
+    state.viewer = new Viewer(host, {
+      url(image) { return image.dataset.full || image.src; },
+      initialViewIndex: index,
+      zoomOnWheel: true,
+      transition: !reduced,
+      title(image) { return image.alt || ""; },
+      hidden() {
+        const current = state.viewer;
+        state.viewer = null;
+        host.remove();
+        if (current) current.destroy();
+      },
+    });
+    state.viewer.show();
+  }
+
+  function ensurePlayer() {
+    if (state.player) return state.player;
+    const video = document.getElementById("theater-video");
+    state.player = new Plyr(video, {
+      loadSprite: false,
+      blankVideo: "viewer/vendor/blank.mp4",
+      iconUrl: "",
+      keyboard: { focused: true, global: false },
+      tooltips: { controls: true, seek: true },
+      invertTime: false,
+      controls: ["play-large", "play", "progress", "current-time", "mute", "volume", "fullscreen"],
+      ratio: null,
+    });
+    state.player.on("loadedmetadata", fitPlayer);
+    state.player.on("error", () => {
+      const clip = state.clip;
+      if (!clip || clip.kind === "video_external") return;
+      showVideoFallback(clip);
+    });
+    return state.player;
+  }
+
+  function fitPlayer() {
+    const media = state.player && state.player.media;
+    if (!media || !media.videoWidth || !media.videoHeight) return;
+    const ratio = media.videoWidth / media.videoHeight;
+    const maxH = Math.max(240, window.innerHeight - 140);
+    const maxW = Math.min(1120, window.innerWidth - 48);
+    theater.style.width = Math.round(Math.min(maxW, maxH * ratio)) + "px";
+  }
+
+  function showVideoFallback(file) {
+    theater.style.removeProperty("width");
+    const plyr = theater.querySelector(".plyr");
+    if (plyr) plyr.hidden = true;
+    document.getElementById("theater-fallback").hidden = false;
+    theater.classList.add("is-failed");
+    document.getElementById("theater-open").href = file.href;
+  }
+
+  function openVideo(file) {
+    const fallback = document.getElementById("theater-fallback");
+    state.clip = file;
+    state.thReturn = document.activeElement;
+    fallback.hidden = true;
+    theater.classList.remove("is-failed");
+    theater.style.removeProperty("width");
+    if (file.kind === "video_external") {
+      const plyr = theater.querySelector(".plyr");
+      if (state.player) state.player.pause();
+      if (plyr) plyr.hidden = true;
+      showVideoFallback(file);
+    } else {
+      const player = ensurePlayer();
+      const plyr = theater.querySelector(".plyr");
+      if (plyr) plyr.hidden = false;
+      player.media.src = file.href;
+      const pending = player.play();
+      if (pending && pending.catch) pending.catch(() => {});
+    }
+    if (!theater.open) theater.showModal();
+    const root = theater.querySelector(".plyr");
+    if (root && !root.hidden && root.focus) root.focus();
+    else document.getElementById("th-close").focus();
+  }
+
+  theater.addEventListener("close", () => {
+    state.clip = null;
+    if (state.player) state.player.pause();
+    const video = document.getElementById("theater-video");
+    video.removeAttribute("src");
+    video.load();
+    if (state.thReturn && state.thReturn.focus) state.thReturn.focus();
+    state.thReturn = null;
+  });
+  theater.addEventListener("click", (event) => {
+    if (event.target === theater) theater.close();
+  });
+  document.getElementById("th-close").addEventListener("click", () => theater.close());
+
+  scroller.addEventListener("scroll", requestPaint, { passive: true });
+  new ResizeObserver(() => requestPaint()).observe(scroller);
+  q.addEventListener("input", () => {
+    applyFilter();
+    scroller.scrollTop = 0;
+  });
+  monthSelect.addEventListener("change", () => {
+    const head = state.layout.find((item) => item.kind === "head" && item.key === monthSelect.value);
+    if (head) scroller.scrollTop = head.top;
+    requestPaint();
+  });
+  scroller.addEventListener("keydown", (event) => {
+    const key = event.key;
+    if (key !== "j" && key !== "k" && key !== "ArrowDown" && key !== "ArrowUp") return;
+    if (!state.filtered.length) return;
+    event.preventDefault();
+    let idx = state.filtered.findIndex((post) => post.id === state.selectedId);
+    if (idx < 0) idx = 0;
+    else if (key === "j" || key === "ArrowDown") idx = Math.min(state.filtered.length - 1, idx + 1);
+    else idx = Math.max(0, idx - 1);
+    ensureVisible(idx);
+    selectPost(state.filtered[idx].id, false);
+  });
+  window.addEventListener("hashchange", openFromHash);
+
+  applyFilter();
+  openFromHash();
+})();
+</script>
+</body>
+</html>

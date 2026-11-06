@@ -16,6 +16,7 @@ from fantia_downloader.archive_db import (
 )
 from fantia_downloader.errors import StructureError
 from fantia_downloader.util import ensure_within_root, require_numeric_id
+from fantia_downloader.viewer import rebuild_all_viewers
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,7 @@ def migrate_output_tree(
                 except OSError:
                     pass
 
+    rebuild_all_viewers(output_dir)
     return stats
 
 
@@ -218,13 +220,22 @@ def _migrate_post(
 
     media_rows = _media_rows(meta) if meta else []
     indexed_keys: set[tuple[str, str]] = set()
+    indexed_names: set[str] = set()
     for item in media_rows:
         content_id = str(item.get("content_id") or "")
         file_id = str(item.get("file_id") or content_id)
         category = str(item.get("content_category") or "unknown")
         url = str(item.get("url") or "")
-        filename = _guess_filename(dest_post_dir, content_id, file_id, url)
+        filename = _guess_filename(
+            dest_post_dir,
+            content_id,
+            file_id,
+            str(item.get("local_filename") or ""),
+        )
         if filename is None:
+            # 別写真を指している古いパスは残さず、後段のファイル名走査に任せる。
+            item.pop("local_filename", None)
+            item.pop("relative_path", None)
             continue
         path = dest_post_dir / filename
         ensure_within_root(output_dir, path)
@@ -244,6 +255,7 @@ def _migrate_post(
             sha256=sha256,
         )
         indexed_keys.add((content_id, file_id))
+        indexed_names.add(filename)
         stats.media_indexed += 1
         item["local_filename"] = filename
         item["relative_path"] = relative_to_output(output_dir, path)
@@ -254,6 +266,8 @@ def _migrate_post(
         if not path.is_file() or path.name in {"metadata.json"}:
             continue
         if path.suffix == ".part":
+            continue
+        if path.name in indexed_names:
             continue
         parsed = _parse_media_filename(path.name)
         if parsed is None:
@@ -317,10 +331,27 @@ def _media_rows(meta: dict) -> list[dict]:
     """contents と旧 media 配列を、索引用のフラットなファイル行にする。"""
     rows: list[dict] = []
     seen: set[tuple[str, str]] = set()
+    by_name: dict[tuple[str, str], int] = {}
 
     def add(row: dict) -> None:
         content_id = str(row.get("content_id") or "")
         file_id = str(row.get("file_id") or content_id)
+        filename = str(row.get("local_filename") or "")
+        if filename.lower() in {"thumbs.db", "ehthumbs.db"}:
+            return
+        name_key = (content_id, filename) if filename else None
+        if name_key and name_key in by_name and not _distinct_photo(filename, file_id):
+            index = by_name[name_key]
+            current = rows[index]
+            if (
+                str(current.get("availability") or "") == "local_only"
+                and str(row.get("availability") or "") != "local_only"
+            ):
+                copied = dict(row)
+                copied["content_id"] = content_id
+                copied["file_id"] = file_id
+                rows[index] = copied
+            return
         key = (content_id, file_id)
         if key in seen:
             return
@@ -328,6 +359,8 @@ def _media_rows(meta: dict) -> list[dict]:
         copied = dict(row)
         copied["content_id"] = content_id
         copied["file_id"] = file_id
+        if name_key:
+            by_name[name_key] = len(rows)
         rows.append(copied)
 
     contents = meta.get("contents")
@@ -387,15 +420,17 @@ def _assemble_contents(rows: list[dict], meta: dict) -> list[dict]:
 
     assembled: list[dict] = []
     for content_id in order:
-        assembled.append(
-            _content_entry(
-                content_id,
-                grouped.get(content_id, []),
-                prior.get(content_id),
-                skipped.get(content_id),
-                categories.get(content_id, ""),
-            )
+        entry = _content_entry(
+            content_id,
+            grouped.get(content_id, []),
+            prior.get(content_id),
+            skipped.get(content_id),
+            categories.get(content_id, ""),
         )
+        text = entry.get("text") or ""
+        if not entry["files"] and not str(text).strip():
+            continue
+        assembled.append(entry)
     return assembled
 
 
@@ -511,37 +546,65 @@ def _load_metadata(post_dir: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _distinct_photo(filename: str, file_id: str) -> bool:
+    """同じパスを共有していても、別の写真 ID なら別名の行として残す。"""
+    parsed = _parse_media_filename(filename)
+    if parsed is None or not file_id.isdigit():
+        return False
+    return file_id != parsed[1]
+
+
 def _guess_filename(
     post_dir: Path,
     content_id: str,
     file_id: str,
-    url: str,
+    local_filename: str = "",
 ) -> str | None:
-    candidates: list[str] = []
-    if content_id and file_id and content_id != file_id:
-        candidates.append(f"{content_id}_{file_id}")
-    if content_id:
-        candidates.append(content_id)
+    """この file_id の実ファイル名を返す。
+
+    ギャラリーは `{content_id}_{file_id}.ext` が並ぶ。コンテンツ ID だけの前方一致は
+    隣の写真にも当たるので、ファイル名から読んだ ID が一致するものだけを返す。
+    """
+    hinted = Path(local_filename).name if local_filename else ""
+    if hinted and _file_belongs(post_dir, hinted, content_id, file_id):
+        return hinted
+
+    exact_stem = (
+        f"{content_id}_{file_id}" if file_id and file_id != content_id else content_id
+    )
+    exact_name: str | None = None
+    prefixed_name: str | None = None
     for path in post_dir.iterdir():
-        if not path.is_file():
+        if not path.is_file() or not _file_belongs(post_dir, path.name, content_id, file_id):
             continue
-        stem = path.stem
-        for prefix in candidates:
-            if stem == prefix or stem.startswith(prefix + "_"):
-                return path.name
-    return None
+        if path.stem == exact_stem:
+            exact_name = path.name
+            break
+        if prefixed_name is None:
+            prefixed_name = path.name
+    return exact_name or prefixed_name
+
+
+def _file_belongs(post_dir: Path, name: str, content_id: str, file_id: str) -> bool:
+    if not name or Path(name).name != name:
+        return False
+    path = post_dir / name
+    if not path.is_file():
+        return False
+    return _parse_media_filename(name) == (content_id, file_id)
 
 
 def _parse_media_filename(name: str) -> tuple[str, str] | None:
-    if name == "metadata.json":
+    if name == "metadata.json" or name.lower() in {"thumbs.db", "ehthumbs.db"}:
         return None
     stem = Path(name).stem
     parts = stem.split("_")
     if not parts:
         return None
     content_id = parts[0]
-    file_id = parts[1] if len(parts) > 1 else content_id
-    return content_id, file_id
+    if len(parts) > 1 and parts[1].isdigit():
+        return content_id, parts[1]
+    return content_id, content_id
 
 
 def _hash_file(path: Path) -> str:

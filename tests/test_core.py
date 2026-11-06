@@ -171,6 +171,7 @@ def test_extract_expired_content_is_not_unknown(caplog: pytest.LogCaptureFixture
         "post_contents": [
             {
                 "id": 80,
+                "title": "夏の写真",
                 "category": "photo_gallery",
                 "visible_status": "expired",
                 "post_content_photos": [
@@ -187,6 +188,7 @@ def test_extract_expired_content_is_not_unknown(caplog: pytest.LogCaptureFixture
     assert info.unknown_visibility_count == 0
     assert info.skipped_contents[0].kind == VisibilityKind.EXPIRED
     assert info.skipped_contents[0].status == "expired"
+    assert info.skipped_contents[0].title == "夏の写真"
     assert any("期限切れ" in rec.message for rec in caplog.records)
     assert not any(rec.levelno >= logging.WARNING for rec in caplog.records)
 
@@ -283,6 +285,8 @@ def test_extract_post_info_blog_comment_lead() -> None:
     assert len(info.media) == 1
     assert info.media[0].content_id == "post-body"
     assert info.media[0].url.endswith("/7.jpg")
+    assert info.contents[0].content_id == "post-body"
+    assert info.contents[0].title == ""
     assert info.contents[0].text == "[image:7]"
 
 

@@ -1,113 +1,200 @@
 # fantia-downloader
 
-Fantia のファンクラブ投稿画像を一括ダウンロードする Python CLI である。
+Fantia のファンクラブ投稿を、閲覧権限がある範囲で一括保存する Python CLI である。画像・ブログ本文・添付ファイル（動画を含む）を取り、ファンクラブごとにオフラインの HTML ビューワーを同梱する。
 
-ブラウザ拡張ではなく CLI を本体としている。理由はファンクラブ単位の長時間・大量ダウンロードでは再開・差分スキップ・レート制限を制御しやすいためである。取得できるのは、指定したアカウントで閲覧権限があるコンテンツのみである。
+ブラウザ拡張ではなく CLI を本体としている。ファンクラブ単位の長時間・大量取得では、再開・差分スキップ・間隔の制御がしやすいためである。
 
-## 必要環境
+## 目次
 
-- Python 3.12+
-- [uv](https://github.com/astral-sh/uv)（推奨）
-- Fantia にログイン済みの `_session_id`
+- [必要環境とインストール](#必要環境とインストール)
+- [最初の実行](#最初の実行)
+- [日常の使い方](#日常の使い方)
+- [保存先とビューワー](#保存先とビューワー)
+- [再開と検証と移行](#再開と検証と移行)
+- [設定ファイル](#設定ファイル)
+- [リファレンス](#リファレンス)
+- [仕組み](#仕組み)
+- [注意](#注意)
 
-## インストール
+## 必要環境とインストール
+
+- Python 3.12 以上
+- [uv](https://github.com/astral-sh/uv)
+- Fantia にログイン済みの Cookie `_session_id`
+
+Pillow（サムネイル）は通常の依存に含まれる。ブラウザから Cookie を読む場合だけ追加コンポーネントが要る。
 
 ```bash
 uv sync
-# ブラウザから Cookie を読む場合
 uv sync --extra browser
 ```
 
-## 認証情報の渡し方
+## 最初の実行
 
-`_session_id` はアカウントへのフルアクセスと同等である。優先順位は次のとおりである。
+`_session_id` はアカウントへのフルアクセスと同等である。値そのものをシェル履歴やチャットに残さない。常用はファイルか、ブラウザからの読み取りにする。
 
-1. `--cookies-from-browser` または `--cookies-file PATH`（`-` で標準入力）※同時指定不可
-2. 環境変数 `FANTIA_COOKIES_FILE`
-3. 設定ファイルの `cookies_file`
-4. デフォルトファイル
-   - Windows: `%APPDATA%\fantia-downloader\cookies.txt`
-   - その他: `~/.config/fantia-downloader/cookies.txt`
-5. 環境変数 `FANTIA_SESSION_ID`
-6. `-c/--cookie`（**非推奨**。シェル履歴・プロセス一覧に残る）
+Windows の Chrome / Edge 系は App-Bound 暗号化のため、Cookie を直接読めないことが多い。Firefox、または手元で書き出した `cookies.txt` を使う。
 
-### ブラウザから取得（推奨）
+### Firefox から読んで保存する
 
-ログイン済みのブラウザから直接 `_session_id` を読む（`uv sync --extra browser` が必要）。
-
-```bash
-uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser firefox
-uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser chrome
-uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser "chrome:Profile 1"
-```
-
-対応ブラウザ例: `chrome`, `chromium`, `edge`, `brave`, `firefox`, `opera`, `opera-gx`, `vivaldi`, `librewolf`, `arc`。
-
-注意:
-
-- 対象ブラウザで [Fantia](https://fantia.jp) にログイン済みであること
-- Windows の Chrome / Edge 系は App-Bound 暗号化のため Cookie を直接読めないことが多い。**firefox** または `cookies.txt` を使うこと
-- Firefox は比較的取りやすく、ブラウザ起動中でも取得できることが多い
-- プロファイル指定（`BROWSER:PROFILE`）は Chromium 系のみ対応である（`/` や `..` は拒否する）
-
-失敗する場合は、次の「ファイルの用意」で cookies.txt を渡すこと。
-
-ログイン確認に成功したセッションは `--save-cookies` でファイルへ保存できる。保存先は次回のファイル解決と同じ順で、`FANTIA_COOKIES_FILE`、設定の `cookies_file`、なければデフォルトパスである。中身は `_session_id` の値1行で、既存ファイルは上書きする。値はログに出さない。権限は現在のユーザーだけが読み書きできるようにする。
+対象の Firefox で [Fantia](https://fantia.jp) にログインした状態で実行する。
 
 ```bash
 uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser firefox --save-cookies
 ```
 
-次回以降は `--cookies-from-browser` を省ける。`--verify` とは同時に使えない。
+ログイン確認のあと、`_session_id` を1行のファイルへ書く。保存先は `FANTIA_COOKIES_FILE`、設定の `cookies_file`、なければ次のデフォルトである。既存ファイルは上書きする。値はログに出さない。権限は現在のユーザーだけが読み書きできるようにする。
 
-### ファイルの用意
+- Windows: `%APPDATA%\fantia-downloader\cookies.txt`
+- その他: `~/.config/fantia-downloader/cookies.txt`
 
-1. ブラウザで [Fantia](https://fantia.jp) にログインする
-2. Cookie `_session_id` を次のいずれかの形式で保存する
-   - Netscape 形式の `cookies.txt`（推奨。拡張で fantia.jp のみエクスポート可）
-   - `_session_id` の値だけを書いたテキストファイル
-3. デフォルトパスに置くか、`--cookies-file` / `FANTIA_COOKIES_FILE` で渡す
+次回からは Cookie の指定を省ける。
 
 ```bash
-# 値だけのファイル例（デフォルトパスへ）
-# Windows PowerShell:
-#   New-Item -ItemType Directory -Force "$env:APPDATA\fantia-downloader"
-#   Set-Content "$env:APPDATA\fantia-downloader\cookies.txt" "YOUR_SESSION_ID"
-mkdir -p ~/.config/fantia-downloader
-echo YOUR_SESSION_ID > ~/.config/fantia-downloader/cookies.txt
-chmod 600 ~/.config/fantia-downloader/cookies.txt
+uv run fantia-downloader https://fantia.jp/fanclubs/12345
 ```
 
-Windows でも他ユーザーから読めないよう、ファイルのアクセス権を制限すること。
+`--save-cookies` は `--verify` と同時に使えない。
 
-### 運用上の注意
+### cookies.txt を自分で置く
 
-- cookies ファイルを git・共有フォルダ・クラウド同期の公開領域に置かない
-- `_session_id` をチャットや Issue に貼らない
-- 期限切れ時はブラウザ再ログインのうえ再エクスポートする
-- `FANTIA_SESSION_ID` は子プロセスや CI ログに漏れやすい。常用はファイル方式を推奨する
+1. ブラウザで Fantia にログインする
+2. `_session_id` を次のどちらかで保存する
+   - Netscape 形式の `cookies.txt`（fantia.jp だけをエクスポートする）
+   - 値だけを1行書いたテキスト
+3. 上のデフォルトパスに置くか、`--cookies-file` で渡す
+
+```bash
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-file cookies.txt
+```
+
+Windows では他ユーザーから読めないよう、ファイルのアクセス権を制限する。
+
+対応ブラウザは `chrome`, `chromium`, `edge`, `brave`, `firefox`, `opera`, `opera-gx`, `vivaldi`, `librewolf`, `arc` である。プロファイルは Chromium 系のみ `chrome:Profile 1` の形で指定できる。`/` や `..` は拒否する。Firefox は起動中でも読めることが多い。
+
+解決の優先順位、環境変数、非推奨の `-c/--cookie` は [認証](#認証) にまとめてある。
+
+## 日常の使い方
+
+URL をそのまま渡す。ファンクラブ URL はそのファンクラブの投稿一覧をたどる。投稿 URL はその1件だけを取る。
+
+```bash
+uv run fantia-downloader https://fantia.jp/fanclubs/12345
+uv run fantia-downloader https://fantia.jp/posts/67890
+uv run fantia-downloader https://fantia.jp/fanclubs/12345/posts
+```
+
+複数 URL を続けて渡せる。
+
+```bash
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 https://fantia.jp/posts/67890
+```
+
+保存せず計画だけ見る。新しいファイル数と、既にあるファイル数をログに出す。
+
+```bash
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 --dry-run
+```
+
+新しい方から投稿数を限る。
+
+```bash
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 -l 10
+```
+
+保存先を変える。
+
+```bash
+uv run fantia-downloader https://fantia.jp/fanclubs/12345 -o D:/fantia
+```
+
+旧形式 `fanclub 12345` / `post 67890` も受け付ける。新規の呼び出しは URL にする。
+
+同じ保存先に対する同時実行はできない。2本目はロックエラーで終了する。
+
+## 保存先とビューワー
+
+既定の保存先は `downloads` である。設定の `output` または `-o` で変えられる。
+
+```text
+downloads/
+  fantia-archive.sqlite
+  fanclub_12345/
+    index.html
+    viewer/
+      post_67890.js
+      thumbs/67890/100_1.jpg
+      vendor/
+    post_67890/
+      metadata.json
+      100_1.jpg
+      200_3.mp4
+```
+
+`index.html` をブラウザで開く。サーバーは不要である。ファンクラブ名、投稿日時、本文、画像、動画をそのフォルダだけで閲覧できる。投稿を数千件にしても、一覧は画面内の行だけを描画する。日付は日本時間で `2025年7月30日(水)` と出す。API が `Mon, 01 Jan 2024 00:00:00 +0900` のような文字列でも、同じ形に直す。
+
+一覧は新しい順で、月ごとに見出しを付ける。同じ日時は投稿 ID の大きい順、日付を読めない投稿は末尾の「日付なし」に置く。投稿 ID は一覧のタイトル横と、本文見出しの脇に出す。本文側の ID は `https://fantia.jp/posts/{id}` を別タブで開く。検索は投稿 ID にも当たる。
+
+投稿リードの本文は各投稿の先頭に置く。その内部 ID `post-body` は画面に出さない。それ以外のコンテンツは、見出しの脇にコンテンツ ID を出す。権限不足などの ID は本文の下の件数に添える。カバー画像が無い投稿は、左の一覧に画像のプレースホルダを出す。
+
+ビューワーの主な操作:
+
+| 操作 | 結果 |
+| --- | --- |
+| 検索欄 | 投稿 ID、タイトル、本文の先頭約80字を絞り込む |
+| 年月 | その月の先頭投稿へ移動する |
+| 一覧にフォーカスして J / K または ↑ / ↓ | 前後の投稿を開く |
+| 画像クリック | 元ファイルを Viewer.js で拡大する。ホイールで拡大縮小でき、ファイル名、ファイルサイズ、ピクセル数を出す。← / → で移動し、Esc か背景クリックで閉じる |
+| 動画サムネイル | その動画だけを Plyr で再生する。枠は動画の縦横比に合う。プレイヤーにフォーカスがあるとき、スペースで再生と一時停止 |
+| アドレスの `#post_67890` | その投稿を開いた状態で読み直せる |
+
+動画は画像と同じサムネイルとして並ぶ。クリックすると、その1本だけを Plyr で再生する。`.mp4` `.m4v` `.webm` は再生する。`.mov` は再生を試み、失敗したら「ファイルを開く」を出す。`.mkv` `.avi` `.wmv` `.mpeg` `.mpg` は最初から再生できない旨を出し、リンクで関連付けられたアプリから開ける。サムネイルは `ffmpeg` があるときだけ作る。無いときはプレースホルダを出す。拡大表示の Viewer.js と再生の Plyr は `viewer/vendor/` に同梱する。ページは外部へ取りに行かない。
+
+本文とファイルが手元に揃い、権限不足や期限切れや旧版の残りが無い投稿には `complete` を付ける。一覧では日付の横、本文では日付とメディア数の横に出す。コンテンツごとには出さない。
+
+画像の一覧、グリッド、本文中の画像は長辺 480px の JPEG サムネイルである。拡大したときだけ元ファイルを表示する。`metadata.json` が無い投稿は一覧に出ない。`--no-metadata` の保存先ではビューワーを組み立てられない。`--dry-run` では `index.html` を書かない。
+
+ファンクラブフォルダだけをコピーすれば、ビューワーも一緒に移動する。`viewer/` を消しても、次回のダウンロードか `migrate` で作り直す。
+
+## 再開と検証と移行
+
+もう一度同じ URL を実行すると、SQLite の索引と実ファイルを見て差分だけを取る。判定に使うのは、ファイルの存在、サイズ、クエリを除いた `source_url` である。タイトルが変わってもパスは変わらない。ファイルを手動で消すと、次回取り直す。
+
+既存ファイルのリモート側メタデータ（ETag やサイズ）まで HEAD で見るのは `--deep-check` を付けたときだけである。
+
+```bash
+uv run fantia-downloader --verify -o downloads
+uv run fantia-downloader --verify https://fantia.jp/fanclubs/12345
+```
+
+`--verify` はダウンロードしない。DB 上で取得済みのファイルについて、サイズと sha256 を読み直す。不一致は `corrupt` になり、次回の通常実行で取り直す。sha256 が未登録なら、その場で計算して保存する。`-l` を付けると検証件数の上限になる。Cookie は要らない。
+
+保存先に古い `{fanclub_id}_{名前}/{post_id}_{タイトル}/` が残っているときは、先に移行する。
+
+```bash
+uv run fantia-downloader migrate -o downloads --dry-run
+uv run fantia-downloader migrate -o downloads
+uv run fantia-downloader migrate -o downloads --hash
+```
+
+`--hash` は移行しながら sha256 も計算する。移行後の安定レイアウトに対してビューワーも更新する。`--dry-run` では移動もビューワー更新もしない。
 
 ## 設定ファイル
 
-常用する保存先や cookies パスは TOML 設定に書ける。秘密そのもの（`_session_id`）は書かず、ファイルパスだけを書く。
-
-場所:
+繰り返し使う保存先と Cookie のパスは TOML に書く。`_session_id` 本体は書かず、ファイルパスだけを書く。
 
 - Windows: `%APPDATA%\fantia-downloader\config.toml`
 - その他: `~/.config/fantia-downloader/config.toml`
-
-サンプル作成:
 
 ```bash
 uv run fantia-downloader --init-config
 ```
 
-例:
+既にファイルがあると上書きしない。別パスで作るときは `--config PATH --init-config` とする。
 
 ```toml
 cookies_file = "cookies.txt"
-# UNC はスラッシュ推奨（"\fantia" の \f が制御文字になるため）
-output = "//192.168.1.10/evs/fantia-download"
+output = "downloads"
 concurrency = 2
 interval = 0.5
 max_pages = 500
@@ -115,146 +202,264 @@ include_thumb = false
 save_metadata = true
 ```
 
-相対パスは `config.toml` と同じディレクトリ基準である。CLI 引数は設定より優先する。
+相対パスは `config.toml` のあるディレクトリが基準である。同じ項目を CLI でも指定したときは、CLI が優先する。キーの一覧は [設定キー](#設定キー) にある。
 
-Windows パス注意: 二重引用符 `"..."` 内では `\f` `\n` などがエスケープになる。UNC は `//server/share/path` か、単引用符リテラル `'\\server\share\path'` を使うこと。
+Windows の TOML では、二重引用符の中の `\f` や `\n` が制御文字になる。UNC は `//192.168.1.10/share/fantia` と書く。バックスラッシュを使うなら単引用符の `'\\192.168.1.10\share\fantia'` にする。
 
-`--config PATH` で別ファイルを指定できる。
+NAS にメディアを置き、DB だけローカルに分けるときは `database` にローカルパスを書く。DB も NAS に置くなら `sqlite_journal_mode = "delete"` にする。WAL は SMB と相性が悪い。
 
-## 使い方
+## リファレンス
 
-Fantia の URL をそのまま渡す（推奨）:
-
-```bash
-uv run fantia-downloader https://fantia.jp/fanclubs/12345
-uv run fantia-downloader https://fantia.jp/posts/67890
-uv run fantia-downloader https://fantia.jp/fanclubs/12345/posts --dry-run
-```
-
-複数 URL も可:
-
-```bash
-uv run fantia-downloader \
-  https://fantia.jp/fanclubs/12345 \
-  https://fantia.jp/posts/67890
-```
-
-デフォルト cookies があればパス省略可。明示する場合:
-
-```bash
-uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-file cookies.txt
-uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser chrome
-```
-
-環境変数:
-
-```bash
-export FANTIA_COOKIES_FILE=~/.config/fantia-downloader/cookies.txt
-uv run fantia-downloader https://fantia.jp/fanclubs/12345
-
-# またはセッション値（補助用）
-export FANTIA_SESSION_ID=YOUR_SESSION_ID
-uv run fantia-downloader https://fantia.jp/fanclubs/12345
-```
-
-投稿数を制限:
-
-```bash
-uv run fantia-downloader https://fantia.jp/fanclubs/12345 -l 10
-```
-
-互換（旧形式）:
-
-```bash
-uv run fantia-downloader fanclub 12345
-uv run fantia-downloader post 67890
-```
-
-主なオプション:
-
-| オプション               | 説明                                                                         |
-| ------------------------ | ---------------------------------------------------------------------------- |
-| `--config`               | 設定ファイルのパス                                                           |
-| `--init-config`          | サンプル設定を作成して終了                                                   |
-| `--cookies-file`         | 認証ファイル（`-` で標準入力）。省略時は上記優先順位で解決                   |
-| `--cookies-from-browser` | ログイン済みブラウザから `_session_id` を取得（`--cookies-file` と同時不可） |
-| `--save-cookies`         | ログイン確認後に `_session_id` を次回使う cookies ファイルへ保存する（`--verify` と同時不可） |
-| `-o/--output`            | 保存先（default: 設定または `downloads`）                                    |
-| `--concurrency`          | メディア同時ダウンロード数（default: 設定または 2）                          |
-| `--interval`             | リクエスト間隔秒（default: 設定または 0.5）                                  |
-| `--max-pages`            | 一覧ページ上限（default: 設定または 500）                                    |
-| `--dry-run`              | 取得計画のみ表示（DB は読み取り専用）                                        |
-| `--verify`               | DB 上の完了ファイルの size/sha256 を検証（ダウンロードなし）                 |
-| `--database`             | SQLite 索引のパス（未指定時は `output/fantia-archive.sqlite`）               |
-| `--deep-check`           | 既存ファイルにも HEAD でリモートメタを確認する                               |
-| `--include-thumb`        | 投稿サムネイルも保存する                                                     |
-| `--no-metadata`          | `metadata.json` を書かない                                                   |
-| `-v/--verbose`           | デバッグログ                                                                 |
-
-サブコマンド:
-
-```bash
-uv run fantia-downloader migrate -o downloads --dry-run
-uv run fantia-downloader migrate -o downloads
-uv run fantia-downloader migrate -o downloads --hash   # 移行時に sha256 も計算
-uv run fantia-downloader migrate -o downloads --database C:/local/archive.sqlite
-uv run fantia-downloader --verify -o downloads
-```
-
-## 保存先の例
+### コマンド
 
 ```text
-downloads/
-  fantia-archive.sqlite
-  fanclub_{fanclub_id}/
-    post_{post_id}/
-      metadata.json          # contents と skipped_contents を含む
-      {content_id}_{photo_id}.jpg
+fantia-downloader [オプション] [TARGET ...]
+fantia-downloader migrate [オプション]
+fantia-downloader --init-config
+fantia-downloader --version
 ```
 
-差分判定は SQLite 索引と実ファイルの存在・サイズ・source_url（クエリ除去後）で行う。タイトル変更でもパスは変わらない。手動削除時は再ダウンロードする。`--verify` で SHA 不一致は `corrupt` になり次回再取得対象になる。SHA 未登録なら検証時に計算して保存する。
+`TARGET` は次のいずれかである。
+
+| 形式 | 意味 |
+| --- | --- |
+| `https://fantia.jp/fanclubs/{id}` | そのファンクラブの投稿を順に取る |
+| `https://fantia.jp/fanclubs/{id}/posts` | 上と同じ |
+| `https://fantia.jp/posts/{id}` | 投稿を1件取る |
+| `fanclub {id}` | 互換。ファンクラブ |
+| `post {id}` | 互換。投稿1件 |
+
+`TARGET` が要るのは通常のダウンロードである。`--init-config`、`migrate`、`--verify` は URL なしでも実行できる。`--verify` に URL を渡すと、そのファンクラブまたは投稿だけを検証する。
+
+### ダウンロードオプション
+
+未指定の項目は、設定ファイルの値、それも無ければ括弧内の既定値を使う。
+
+| オプション | 既定 | 説明 |
+| --- | --- | --- |
+| `--config PATH` | OS ごとの `config.toml` | 設定ファイル |
+| `--init-config` | | サンプル設定を作って終了する。既存ファイルは上書きしない |
+| `--cookies-file PATH` | [認証](#認証) の順で解決 | Netscape 形式または `_session_id` 1行。`-` で標準入力。`--cookies-from-browser` と同時には使えない |
+| `--cookies-from-browser BROWSER[:PROFILE]` | | ログイン済みブラウザから `_session_id` を読む。`uv sync --extra browser` が必要 |
+| `--save-cookies` | | ログイン確認後に Cookie をファイルへ保存する。`--verify` と同時には使えない |
+| `-c` / `--cookie` | | 非推奨。値を直接渡す。ヘルプには出さない |
+| `-o` / `--output PATH` | `downloads` | 保存先 |
+| `--database PATH` | `{output}/fantia-archive.sqlite` | SQLite 索引 |
+| `--concurrency N` | `2` | メディアの同時ダウンロード数。1 以上 |
+| `--interval SEC` | `0.5` | リクエスト間隔（秒）。0 以上 |
+| `--max-pages N` | `500` | ファンクラブ一覧のページ上限 |
+| `-l` / `--limit N` | 無制限 | ファンクラブあたりの投稿数。`--verify` では検証件数 |
+| `--dry-run` | | 計画だけ表示する。DB は読み取り専用。ビューワーは書かない |
+| `--verify` | | 取得済みファイルのサイズと sha256 を検証する。ダウンロードしない |
+| `--deep-check` | オフ | 既存ファイルにも HEAD でリモートのメタデータを確認する |
+| `--include-thumb` | オフ | 投稿サムネイルも保存する |
+| `--no-metadata` | | `metadata.json` を書かない。ビューワーの材料が無くなる |
+| `-v` / `--verbose` | | デバッグログ |
+| `--version` | | バージョンを表示して終了する |
+
+### migrate オプション
+
+| オプション | 説明 |
+| --- | --- |
+| `--config PATH` | 設定ファイル |
+| `-o` / `--output PATH` | 移行する保存先。既定は設定または `downloads` |
+| `--database PATH` | SQLite 索引。既定は設定または `{output}/fantia-archive.sqlite` |
+| `--dry-run` | 移動せず計画だけ表示する |
+| `--hash` | 移行時に sha256 を計算して DB へ書く |
+| `-v` / `--verbose` | デバッグログ |
+
+### 終了コード
+
+| コード | 意味 |
+| --- | --- |
+| `0` | 完了。`--verify` で不一致が無いときも含む |
+| `1` | ダウンロード失敗、検証の不一致、移行エラー、ロック取得失敗、入出力エラー |
+| `2` | 認証または CSRF の失敗。Cookie の期限切れを疑う |
+| `3` | 応答の構造が想定と違う。サイト仕様の変更の可能性がある |
+| `130` | 中断（Ctrl+C）。中断時点までに保存できたファンクラブのビューワーは更新する |
+
+個別の投稿が失敗しても、ファンクラブ巡回は続く。恒久エラーと再試行後の失敗は完了ログに件数が出て、終了コードは `1` になる。認証エラーと構造エラーはそこで全体を止める。
+
+### 認証
+
+`_session_id` は次の順で決まる。上にある指定が優先される。
+
+1. `--cookies-from-browser` または `--cookies-file`（同時指定はエラー）
+2. 環境変数 `FANTIA_COOKIES_FILE`
+3. 設定の `cookies_file`
+4. デフォルトの `cookies.txt`
+5. 環境変数 `FANTIA_SESSION_ID`
+6. `-c` / `--cookie`
+
+```bash
+# bash
+export FANTIA_COOKIES_FILE=~/.config/fantia-downloader/cookies.txt
+
+# PowerShell
+$env:FANTIA_COOKIES_FILE = "$env:APPDATA\fantia-downloader\cookies.txt"
+```
+
+`FANTIA_SESSION_ID` は子プロセスや CI のログに残りやすい。常用はファイルにする。Cookie ファイルは git、共有フォルダ、クラウドの公開領域に置かない。期限が切れたらブラウザで入り直し、同じ手順で更新する。
+
+`--save-cookies` の書き込み先は、`FANTIA_COOKIES_FILE`、設定の `cookies_file`、なければデフォルトパスである。
+
+### 設定キー
+
+| キー | 型 | 既定 | 説明 |
+| --- | --- | --- | --- |
+| `cookies_file` | 文字列 | | Cookie ファイル。相対パスは設定ファイルのディレクトリ基準 |
+| `output` | 文字列 | `downloads`（CLI 側） | 保存先。UNC は `//server/share/path` |
+| `database` | 文字列 | `{output}/fantia-archive.sqlite` | SQLite のパス。NAS 運用ではローカルを推奨 |
+| `sqlite_journal_mode` | `wal` または `delete` | `wal` | DB を SMB 上に置くときは `delete` |
+| `concurrency` | 整数 ≥ 1 | `2` | メディアの同時ダウンロード数 |
+| `interval` | 数値 ≥ 0 | `0.5` | リクエスト間隔（秒） |
+| `max_pages` | 整数 ≥ 1 | `500` | 一覧ページの上限 |
+| `include_thumb` | 真偽値 | `false` | 投稿サムネイルも保存する |
+| `save_metadata` | 真偽値 | `true` | `metadata.json` を書く |
+| `hash_max_bytes` | 整数 ≥ 1 | 無制限 | このバイト数を超えるファイルは取得時の sha256 を省略する |
+
+表に無いキーは読み飛ばす。型が違う値は起動時にエラーになる。
+
+### ディレクトリ
+
+```text
+{output}/
+  fantia-archive.sqlite
+  fanclub_{fanclub_id}/
+    index.html
+    viewer/post_{post_id}.js
+    viewer/thumbs/{post_id}/{stem}.jpg
+    viewer/vendor/
+    post_{post_id}/
+      metadata.json
+      {content_id}_{file_id}[_{名前}].{ext}
+```
+
+ID は数字だけである。表示名やタイトルが変わってもディレクトリ名は変わらない。`viewer/` は投稿ディレクトリではない。`migrate` はここをメディアとして登録しない。Windows が作る `Thumbs.db` と `ehthumbs.db` もメディアにせず、ビューワーにも出さない。
+
+取得対象は次のとおりである。
+
+| 種類 | 保存するもの |
+| --- | --- |
+| フォトギャラリー | 各画像。ギャラリー全体の ZIP 用 `download_uri` は取らない |
+| ブログ | 本文と、本文中の画像。画像位置は `[image:{file_id}]` |
+| 投稿リード | `content_id` が `post-body` の本文。`contents` の先頭に置く。画面にはこの ID を出さない |
+| ファイル添付 | 画像・動画・その他。拡張子が無くても `file` カテゴリは保存する |
+| サムネイル | `--include-thumb` または `include_thumb = true` のときだけ |
+
+ブログの `comment` は Quill Delta をプレーンテキストへ畳む。それ以外の `comment` はそのまま `text` に残す。空の本文はキー自体を書かない。
 
 ### metadata.json
 
-`contents` は `post_contents` 1 件につき 1 要素である。ファイルは各要素の `files` にぶら下げる。ブログ本文と投稿リード（`content_id` が `post-body`）は `text` に残す。ブログの `comment` は Quill Delta を文字列へ畳み、画像の位置は `[image:{file_id}]` とする。`blog` 以外の `comment` はそのまま残す。空の本文はキーを書かない。
+投稿ディレクトリに1つある。ビューワーと、権限を失ったあとの対応表の両方の材料である。
 
-`files` の `availability` は今回見えている `current` と、DB 上 `ok` かつ実ファイルがある過去取得分 `local_only` である。プラン解約後の再実行でもローカル対応表は消えない。本文は今回の応答があれば `text_source: current` で上書きする。応答に本文が無いときは直前の `metadata.json` から `text_source: retained` として引き継ぐ。API から消えたが手元にファイルまたは本文があるコンテンツは `kind: retained` である。
+```json
+{
+  "post_id": "67890",
+  "title": "タイトル",
+  "posted_at": "2024-03-12T12:00:00.000+09:00",
+  "fanclub_id": "12345",
+  "fanclub_name": "ファンクラブ名",
+  "skipped_contents": [
+    {"content_id": "300", "status": "plan_only", "kind": "locked"}
+  ],
+  "contents": [
+    {
+      "content_id": "post-body",
+      "category": "blog",
+      "title": "",
+      "visible_status": "visible",
+      "kind": "visible",
+      "text": "本文\n[image:9]\n続き",
+      "text_source": "current",
+      "files": []
+    },
+    {
+      "content_id": "100",
+      "category": "photo_gallery",
+      "title": "",
+      "visible_status": "visible",
+      "kind": "visible",
+      "files": [
+        {
+          "file_id": "1",
+          "url": "https://example.example/100_1.jpg",
+          "local_filename": "100_1.jpg",
+          "relative_path": "fanclub_12345/post_67890/100_1.jpg",
+          "availability": "current"
+        }
+      ]
+    }
+  ],
+  "raw_keys": ["id", "title"]
+}
+```
 
-`migrate` は旧形式のフラットな `media` 配列を `contents` にまとめ、既にある本文は維持する。
+`url` はクエリを除いた参照用である。署名付きのトークンは残さない。
 
-### skipped_contents（権限・不可視）
+`files[].availability`
 
-閲覧できない `post_contents` はダウンロードせず、`metadata.json` の `skipped_contents` に記録する。既存ファイルの差分スキップ（完了ログの `skipped_existing`）とは別である。本文とファイルはここには入れず、残っている場合は `contents` 側に置く。
+| 値 | 意味 |
+| --- | --- |
+| `current` | 今回の応答に含まれ、保存対象になっている |
+| `local_only` | 今回の応答には無いが、DB 上 `ok` かつ実ファイルがある過去取得分 |
 
-各要素は `content_id` / `status`（API の素の `visible_status`。空なら `"(empty)"`）/ `kind` を持つ。
+プランをやめたあとに再実行しても、手元にあるファイルの対応表は消えない。本文は今回の応答があれば `text_source: current` で上書きする。応答に本文が無いときは、直前の `metadata.json` から `text_source: retained` として引き継ぐ。API から消えたがファイルまたは本文が残っているコンテンツは `kind: retained` である。
 
-| kind      | 意味               | 例                                                                 |
-| --------- | ------------------ | ------------------------------------------------------------------ |
-| `locked`  | 既知の権限不足・非公開 | `uncatchable`, `invisible`, `locked`, `members_only`, `plan_only` |
-| `expired` | 閲覧期限切れ         | `expired`                                                          |
-| `unknown` | 未対応または欠落     | 新ステータス、空文字                                                 |
+`contents[].kind` は `visible`、`locked`、`expired`、`unknown`、`retained` のいずれかである。
 
-完了ログの「権限不足スキップ」「期限切れスキップ」「unknown_visibility」はここを集計した値である。`expired` は既知の期限切れであり、仕様変更の警告には含めない。`unknown` が増えたらサイト仕様変更の可能性がある。`skipped_contents` は常に今回の権限状態を正とする。ファイルも本文も無いロック済み・期限切れコンテンツは `skipped_contents` だけに残る。
+### skipped_contents
 
-旧レイアウト `{fanclub_id}_{name}/{post_id}_{title}/` がある場合は `migrate` で移行すること。
+今回 `visible` でなかった `post_contents` の権限ログである。ダウンロードはしない。本文とファイルはここには入れず、残っていれば `contents` 側に置く。既存ファイルを差分スキップした件数（完了ログの `skipped_existing`）とは別である。
 
-NAS にメディアを置く場合は、設定で `database` をローカルに分離し、DB を NAS に置くなら `sqlite_journal_mode = "delete"` を推奨する。既存ファイルへの HEAD 確認は `--deep-check` 指定時のみ行う。
+| フィールド | 意味 |
+| --- | --- |
+| `content_id` | コンテンツ ID |
+| `status` | API の `visible_status`。空なら `(empty)` |
+| `kind` | 下表の分類 |
+| `title` | API のタイトル。空なら書かない |
 
-## 仕組みの概要
+| kind | 意味 | status の例 |
+| --- | --- | --- |
+| `locked` | 既知の権限不足・非公開 | `uncatchable`, `invisible`, `locked`, `members_only`, `plan_only` |
+| `expired` | 閲覧期限切れ | `expired` |
+| `unknown` | 未対応、または status 欠落 | 新しいステータス、空文字 |
 
-公開ドキュメント化されたファンクラブ一括取得 API は確認できておらず、既存ツールと同様に投稿一覧 HTML と Web 内部 API を組み合わせている。
+`skipped_contents` は毎回、今回の権限状態で書き直す。ファイルも本文も無いロック済み・期限切れは、ここだけに残る。期限切れでタイトルがあるものは、ビューワーの本文にコンテンツ ID とタイトルを出す。中身のファイルは出さない。件数は本文の投稿タイトル下、日付の横に出す。完了ログの「権限不足スキップ」「期限切れスキップ」「unknown_visibility」はこの分類の件数である。`expired` は既知の状態なので、仕様変更の警告には含めない。`unknown` が増えたら、サイト側の変更を疑う。
 
-1. 上記の優先順位で `_session_id` を解決する
-2. トップページから CSRF を取得し、`/api/v1/me` でログインを確認する
-3. `/fanclubs/{id}/posts?page=N` の HTML から投稿カード内の投稿 ID を収集する（最大ページ・重複集合で終了）
-4. `/api/v1/posts/{id}` から `post_contents` を取得する（CSRF は再利用。403 時のみ再取得して 1 回再試行）
-5. 写真ギャラリー・ブログ内画像・ファイル添付（動画含む）を安定IDパスへ保存し、DB にメタ／sha256 を記録する
-6. `visible` 以外は `skipped_contents` として `metadata.json` に残し、既知の権限不足（`locked`）、期限切れ（`expired`）、未知（`unknown`、欠落含む）に分ける。`contents` はコンテンツごとに本文とファイルを持ち、今回分と DB 上の取得済み、直前まで残っていた本文をマージする
+### 索引データベース
+
+`fantia-archive.sqlite` が差分判定の索引である。メディアの状態は次のとおりである。
+
+| status | 意味 |
+| --- | --- |
+| `ok` | 取得済み。サイズと、計算していれば sha256 を持つ |
+| `failed` | 取得に失敗した |
+| `partial` | 途中までしか書いていない |
+| `missing` | `--verify` で実ファイルが無かった |
+| `corrupt` | `--verify` でサイズまたは sha256 が一致しなかった |
+
+`corrupt` と `missing` は次回の通常実行で取り直す。`hash_max_bytes` を超えて sha256 を省略したファイルは、`--verify` のときに計算して埋める。
+
+同じ `output` を複数プロセスで同時に更新することはできない。ロックを取れなければ終了コード `1` で止まる。
+
+## 仕組み
+
+公開されたファンクラブ一括取得 API は確認していない。投稿一覧の HTML と、Web 内部 API を組み合わせている。
+
+1. [認証](#認証) の順で `_session_id` を解決する
+2. トップページから CSRF を取り、`/api/v1/me` でログインを確認する
+3. `/fanclubs/{id}/posts?page=N` の HTML から投稿 ID を集める。空ページ、既出の ID、または `--max-pages` で終わる
+4. `/api/v1/posts/{id}` から `post_contents` を取る。CSRF は再利用し、403 のときだけ取り直して1回再試行する
+5. 安定 ID のパスへ保存し、SQLite にパス・サイズ・sha256 を記録する
+6. `metadata.json` を書き、最後にそのファンクラブの `index.html` を作り直す
+
+中断しても、そこまでに保存したファンクラブのビューワーは更新する。
 
 ## 注意
 
-- **非公式の自動化ツールである。** Fantia の利用規約で許可されていない可能性がある。アカウント制限・BAN などのリスクを理解したうえで、自己責任で使うこと
-- 非公開の Web 内部 API を利用している。仕様変更で動作しなくなる可能性がある
-- 利用規約・著作権を守ること。再配布は行わないこと
-- サーバー負荷を避けるため、間隔と同時接続数を極端に上げないこと
-- 未知の `visible_status` が増えた場合はサイト変更のサインとして確認すること
+- 非公式の自動化ツールである。Fantia の利用規約で許可されていない可能性がある。アカウント制限などのリスクを理解したうえで、自己責任で使うこと
+- 非公開の Web 内部 API に依存している。仕様が変わると動かなくなる
+- 取得できるのは、そのアカウントで見られるコンテンツだけである
+- 利用規約と著作権を守ること。ダウンロードしたファイルを再配布しないこと
+- 間隔と同時接続を極端に上げないこと。既定は 0.5 秒間隔、同時 2 本である

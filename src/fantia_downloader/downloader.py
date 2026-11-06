@@ -26,7 +26,7 @@ from fantia_downloader.errors import (
     StructureError,
 )
 from fantia_downloader.extractor import extract_post_info
-from fantia_downloader.models import MediaFile, PostContent, PostInfo, VisibilityKind
+from fantia_downloader.models import MediaFile, PostContent, PostInfo, SkippedContent, VisibilityKind
 from fantia_downloader.util import (
     extension_from_url,
     is_fatal_io_error,
@@ -114,6 +114,7 @@ class PostDownloader:
         self._lock = Lock()
         self.stats = DownloadStats()
         self.plan = DownloadPlan()
+        self.viewer_fanclub_ids: set[str] = set()
 
     def process_post(
         self,
@@ -189,6 +190,7 @@ class PostDownloader:
             return info
 
         if info.fanclub_id:
+            self.viewer_fanclub_ids.add(info.fanclub_id)
             self._db.upsert_fanclub(
                 info.fanclub_id, info.fanclub_name or info.fanclub_id
             )
@@ -218,6 +220,14 @@ class PostDownloader:
 
         self._download_media(info, planned_paths)
         return info
+
+    def write_viewers(self) -> None:
+        """保存したファンクラブの index.html を作り直す。dry-run では何もしない。"""
+        if self._dry_run or not self.viewer_fanclub_ids:
+            return
+        from fantia_downloader.viewer import rebuild_viewers_for_ids
+
+        rebuild_viewers_for_ids(self._output_dir, self.viewer_fanclub_ids)
 
     def verify_media(
         self,
@@ -422,6 +432,7 @@ class PostDownloader:
         local_groups, local_categories = self._local_only_groups(
             info.post_id,
             set(planned_by_key),
+            {dest.name for (_media, dest), _exists in planned},
         )
 
         entries: dict[str, dict] = {}
@@ -533,12 +544,7 @@ class PostDownloader:
             "fanclub_id": info.fanclub_id,
             "fanclub_name": info.fanclub_name,
             "skipped_contents": [
-                {
-                    "content_id": skipped.content_id,
-                    "status": skipped.status,
-                    "kind": skipped.kind.value,
-                }
-                for skipped in info.skipped_contents
+                _skipped_record(skipped) for skipped in info.skipped_contents
             ],
             "contents": [entries[content_id] for content_id in order],
             "raw_keys": sorted(raw_post.keys()),
@@ -556,12 +562,17 @@ class PostDownloader:
         self,
         post_id: str,
         current_keys: set[tuple[str, str]],
+        current_names: set[str],
     ) -> tuple[dict[str, list[dict]], dict[str, str]]:
         groups: dict[str, list[dict]] = {}
         categories: dict[str, str] = {}
         for record in self._db.iter_ok_media(post_id=post_id):
             key = (record.content_id, record.file_id)
             if key in current_keys:
+                continue
+            if Path(record.relative_path).name in current_names:
+                continue
+            if Path(record.relative_path).name.lower() in {"thumbs.db", "ehthumbs.db"}:
                 continue
             if not local_file_matches_record(self._output_dir, record):
                 continue
@@ -865,6 +876,18 @@ def _visible_contents(info: PostInfo) -> list[PostContent]:
             order.append(media.content_id)
         content.media.append(media)
     return [grouped[content_id] for content_id in order]
+
+
+def _skipped_record(skipped: SkippedContent) -> dict:
+    record = {
+        "content_id": skipped.content_id,
+        "status": skipped.status,
+        "kind": skipped.kind.value,
+    }
+    title = skipped.title.strip()
+    if title and title != "post-body":
+        record["title"] = title
+    return record
 
 
 def _content_payload(
