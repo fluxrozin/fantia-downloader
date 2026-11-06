@@ -112,7 +112,7 @@ def rebuild_fanclub_viewer(
     )
     with progress:
         for post_dir, meta_path, meta in readable:
-            post_id = _POST_DIR_RE.fullmatch(post_dir.name).group(1)  # type: ignore[union-attr]
+            post_id = _post_id(post_dir)
             progress.advance(post_id)
             reused = _reuse_post(post_dir, meta_path, meta)
             if reused is None:
@@ -255,6 +255,13 @@ def _posted_at_utc(value: str) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _post_id(post_dir: Path) -> str:
+    match = _POST_DIR_RE.fullmatch(post_dir.name)
+    if match is None:
+        raise ValueError(f"投稿ディレクトリではない: {post_dir.name}")
+    return match.group(1)
+
+
 def _post_dirs(fanclub_dir: Path) -> list[Path]:
     found: list[Path] = []
     for child in fanclub_dir.iterdir():
@@ -282,7 +289,7 @@ def _build_post(
     meta_path: Path,
     meta: dict,
 ) -> tuple[dict, dict, set[str]]:
-    post_id = _POST_DIR_RE.fullmatch(post_dir.name).group(1)  # type: ignore[union-attr]
+    post_id = _post_id(post_dir)
     contents_out: list[dict] = []
     images = 0
     videos = 0
@@ -412,7 +419,7 @@ def _reuse_post(
 
     画像の開き直しを省く。ファイルが増えた、新しい、サムネイルが欠けたときは None。
     """
-    post_id = _POST_DIR_RE.fullmatch(post_dir.name).group(1)  # type: ignore[union-attr]
+    post_id = _post_id(post_dir)
     script = post_dir.parent / "viewer" / f"post_{post_id}.js"
     if not _script_is_current(script, meta_path):
         return None
