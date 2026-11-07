@@ -49,6 +49,8 @@ def extract_post_info(post: dict[str, Any], *, include_thumb: bool = False) -> P
         posted_at=str(post.get("posted_at") or ""),
         fanclub_id=fanclub_id,
         fanclub_name=str(fanclub.get("name") or ""),
+        tags=_post_tags(post),
+        likes_count=_likes_count(post),
     )
 
     contents = list(post.get("post_contents") or [])
@@ -123,6 +125,35 @@ def extract_post_info(post: dict[str, Any], *, include_thumb: bool = False) -> P
         info.media.extend(files)
 
     return info
+
+
+def _post_tags(post: dict[str, Any]) -> list[str]:
+    """投稿タグの名前だけを、出現順・重複なしで返す。"""
+    raw = post.get("tags")
+    if not isinstance(raw, list):
+        return []
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+        elif isinstance(item, str):
+            name = item.strip()
+        else:
+            continue
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def _likes_count(post: dict[str, Any]) -> int | None:
+    """いいね数。欠落や整数以外は None。"""
+    value = post.get("likes_count")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
 
 
 def _thumb_content(post: dict[str, Any]) -> dict[str, Any] | None:

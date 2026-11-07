@@ -422,7 +422,8 @@ class PostDownloader:
         ある過去取得分は local_only として同じコンテンツへ残す。
         本文は今回の応答を current とし、権限喪失などで応答に本文が無いときは
         直前の metadata.json から retained として引き継ぐ。
-        skipped_contents は今回 visible でなかったコンテンツの権限ログである。
+        skipped_contents は、今回 visible でなく、contents にファイルも本文も
+        残らなかったコンテンツだけの権限ログである。
         """
         priors = _load_prior_contents(post_dir)
         planned_by_key = {
@@ -544,9 +545,13 @@ class PostDownloader:
             "fanclub_id": info.fanclub_id,
             "fanclub_name": info.fanclub_name,
             "skipped_contents": [
-                _skipped_record(skipped) for skipped in info.skipped_contents
+                _skipped_record(skipped)
+                for skipped in info.skipped_contents
+                if skipped.content_id not in entries
             ],
             "contents": [entries[content_id] for content_id in order],
+            "tags": list(info.tags),
+            "likes_count": info.likes_count,
             "raw_keys": sorted(raw_post.keys()),
         }
         path = post_dir / "metadata.json"

@@ -70,6 +70,60 @@ def test_lead_body_is_first_and_system_files_are_omitted(tmp_path: Path) -> None
     assert payload["skipped"]["items"] == [{"content_id": "300", "kind": "locked"}]
 
 
+def test_represented_skip_is_not_counted_again(tmp_path: Path) -> None:
+    fanclub = tmp_path / "fanclub_10"
+    post = fanclub / "post_20"
+    post.mkdir(parents=True)
+    Image.new("RGB", (20, 20), (10, 10, 10)).save(post / "200_1.png")
+    (post / "metadata.json").write_text(
+        json.dumps(
+            {
+                "title": "t",
+                "posted_at": "2024-01-01T00:00:00+09:00",
+                "fanclub_name": "Club",
+                "skipped_contents": [
+                    {"content_id": "200", "status": "catchable", "kind": "locked", "title": "有料"},
+                    {"content_id": "300", "status": "uncatchable", "kind": "locked"},
+                ],
+                "contents": [
+                    {
+                        "content_id": "200",
+                        "category": "photo_gallery",
+                        "title": "有料",
+                        "visible_status": "catchable",
+                        "kind": "locked",
+                        "files": [
+                            {
+                                "file_id": "1",
+                                "local_filename": "200_1.png",
+                                "availability": "local_only",
+                            }
+                        ],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rebuild_fanclub_viewer(fanclub)
+    payload = _payload((fanclub / "viewer" / "post_20.js").read_text(encoding="utf-8"))
+    assert payload["complete"] is False
+    assert payload["skipped"]["locked"] == 1
+    assert payload["skipped"]["items"] == [{"content_id": "300", "kind": "locked"}]
+    assert [item["content_id"] for item in payload["contents"]] == ["200"]
+
+    meta = json.loads((post / "metadata.json").read_text(encoding="utf-8"))
+    meta["skipped_contents"] = [
+        item for item in meta["skipped_contents"] if item["content_id"] != "300"
+    ]
+    (post / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    rebuild_fanclub_viewer(fanclub)
+    payload = _payload((fanclub / "viewer" / "post_20.js").read_text(encoding="utf-8"))
+    assert payload["complete"] is True
+    assert payload["skipped"]["locked"] == 0
+
+
 def test_expired_title_is_kept_for_the_viewer(tmp_path: Path) -> None:
     fanclub = tmp_path / "fanclub_10"
     post = fanclub / "post_20"
@@ -157,6 +211,47 @@ def test_classify_media() -> None:
     assert classify_media("clip.mkv") == "video_external"
     assert classify_media("clip.avi") == "video_external"
     assert classify_media("data.zip") == "file"
+
+
+def test_catalog_keeps_tags_and_likes(tmp_path: Path) -> None:
+    fanclub = tmp_path / "fanclub_10"
+    meta = _write_post(
+        fanclub,
+        "20",
+        title="tagged",
+        posted_at="2024-01-01T00:00:00+09:00",
+        fanclub_name="Club",
+        text="本文",
+        files=[("100_1.png", "image")],
+    )
+    payload = json.loads(meta.read_text(encoding="utf-8"))
+    payload["tags"] = ["夏", "  ", "夏", 1]
+    payload["likes_count"] = 12
+    meta.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    bare = _write_post(
+        fanclub,
+        "21",
+        title="bare",
+        posted_at="2024-02-01T00:00:00+09:00",
+        fanclub_name="Club",
+        text="",
+        files=[],
+    )
+    bare_payload = json.loads(bare.read_text(encoding="utf-8"))
+    bare_payload["likes_count"] = True
+    bare.write_text(json.dumps(bare_payload, ensure_ascii=False), encoding="utf-8")
+
+    assert rebuild_fanclub_viewer(fanclub) == 2
+    catalog = _catalog((fanclub / "index.html").read_text(encoding="utf-8"))
+    by_id = {post["id"]: post for post in catalog["posts"]}
+    assert by_id["20"]["tags"] == ["夏"]
+    assert by_id["20"]["likes_count"] == 12
+    assert by_id["21"]["tags"] == []
+    assert by_id["21"]["likes_count"] is None
+    html = (fanclub / "index.html").read_text(encoding="utf-8")
+    assert "post.tags" in html
+    assert "★" in html
+    assert 'class="likes"' in html
 
 
 def test_rebuild_writes_light_catalog_and_post_script(tmp_path: Path) -> None:
@@ -427,7 +522,9 @@ def test_complete_requires_local_files_and_no_skips(tmp_path: Path) -> None:
     assert catalog["posts"][0]["complete"] is False
 
     meta = json.loads((post / "metadata.json").read_text(encoding="utf-8"))
-    meta["contents"] = meta["contents"][:2]
+    meta["contents"] = [
+        item for item in meta["contents"] if item["content_id"] != "300"
+    ]
     (post / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
     rebuild_fanclub_viewer(fanclub)
     payload = _payload((fanclub / "viewer" / "post_7.js").read_text(encoding="utf-8"))

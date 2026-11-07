@@ -19,6 +19,7 @@ class VisibilityKind(StrEnum):
 KNOWN_LOCKED_STATUSES = frozenset(
     {
         "uncatchable",
+        "catchable",
         "invisible",
         "locked",
         "members_only",
@@ -82,6 +83,8 @@ class PostInfo:
     media: list[MediaFile] = field(default_factory=list)
     skipped_contents: list[SkippedContent] = field(default_factory=list)
     contents: list[PostContent] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
+    likes_count: int | None = None
 
     @property
     def locked_count(self) -> int:

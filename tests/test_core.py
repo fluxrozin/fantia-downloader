@@ -155,11 +155,43 @@ def test_list_page_structure_error() -> None:
 def test_classify_visibility() -> None:
     assert classify_visibility("visible") == VisibilityKind.VISIBLE
     assert classify_visibility("uncatchable") == VisibilityKind.LOCKED
+    assert classify_visibility("catchable") == VisibilityKind.LOCKED
+    assert classify_visibility("Catchable") == VisibilityKind.LOCKED
     assert classify_visibility("expired") == VisibilityKind.EXPIRED
     assert classify_visibility("Expired") == VisibilityKind.EXPIRED
     assert classify_visibility("weird_new_status") == VisibilityKind.UNKNOWN
     assert classify_visibility("") == VisibilityKind.UNKNOWN
     assert classify_visibility("   ") == VisibilityKind.UNKNOWN
+
+
+def test_extract_catchable_is_locked_not_unknown(caplog: pytest.LogCaptureFixture) -> None:
+    post = {
+        "id": 9,
+        "title": "tier",
+        "posted_at": "",
+        "fanclub": {"id": 1, "name": "c"},
+        "post_contents": [
+            {
+                "id": 90,
+                "title": "上位プラン",
+                "category": "photo_gallery",
+                "visible_status": "catchable",
+                "post_content_photos": [
+                    {"id": 1, "url": {"original": "https://cdn.example/paid.jpg"}},
+                ],
+            }
+        ],
+    }
+    with caplog.at_level(logging.INFO):
+        info = extract_post_info(post)
+    assert info.media == []
+    assert info.contents == []
+    assert info.locked_count == 1
+    assert info.unknown_visibility_count == 0
+    assert info.skipped_contents[0].kind == VisibilityKind.LOCKED
+    assert info.skipped_contents[0].status == "catchable"
+    assert any("権限不足" in rec.message for rec in caplog.records)
+    assert not any(rec.levelno >= logging.WARNING for rec in caplog.records)
 
 
 def test_extract_expired_content_is_not_unknown(caplog: pytest.LogCaptureFixture) -> None:
@@ -258,6 +290,56 @@ def test_extract_post_info_photos_and_blog() -> None:
     assert info.skipped_contents[0].kind == VisibilityKind.LOCKED
     assert info.skipped_contents[1].kind == VisibilityKind.UNKNOWN
     assert info.skipped_contents[2].kind == VisibilityKind.UNKNOWN
+
+
+def test_extract_post_info_tags_and_likes() -> None:
+    post = {
+        "id": 5,
+        "title": "tagged",
+        "posted_at": "",
+        "fanclub": {"id": 1, "name": "c"},
+        "likes_count": 12,
+        "tags": [
+            {"name": "夏", "uri": "/fanclubs/1/posts?tag=%E5%A4%8F"},
+            {"name": "  "},
+            "単体",
+            {"name": "夏"},
+            {"uri": "/x"},
+            None,
+        ],
+        "post_contents": [],
+    }
+    info = extract_post_info(post)
+    assert info.tags == ["夏", "単体"]
+    assert info.likes_count == 12
+
+    missing = extract_post_info(
+        {
+            "id": 6,
+            "title": "",
+            "posted_at": "",
+            "fanclub": {"id": 1, "name": "c"},
+            "likes_count": True,
+            "tags": "夏",
+            "post_contents": [],
+        }
+    )
+    assert missing.tags == []
+    assert missing.likes_count is None
+
+    zero = extract_post_info(
+        {
+            "id": 7,
+            "title": "",
+            "posted_at": "",
+            "fanclub": {"id": 1, "name": "c"},
+            "likes_count": 0,
+            "tags": [],
+            "post_contents": [],
+        }
+    )
+    assert zero.tags == []
+    assert zero.likes_count == 0
 
 
 def test_extract_post_info_blog_comment_lead() -> None:

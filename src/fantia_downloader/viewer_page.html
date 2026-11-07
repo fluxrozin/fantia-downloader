@@ -193,6 +193,19 @@
   }
   .hero-copy .complete { color: #f7f4ee; border-color: rgba(247, 244, 238, 0.72); }
   .row .complete { font-size: 9px; padding: 0 5px; }
+  .likes {
+    flex: none;
+    margin: 0;
+    padding: 0 5px;
+    border: 1px solid var(--accent);
+    border-radius: 2px;
+    color: var(--accent);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.5;
+  }
+  .hero-copy .likes { color: #f7f4ee; border-color: rgba(247, 244, 238, 0.72); }
+  .row .likes { font-size: 10px; padding: 0 4px; }
   .row .post-id { font-size: 11px; }
   .row .title {
     flex: 1;
@@ -254,6 +267,24 @@
   .hero-copy h2 { pointer-events: auto; }
   .hero-copy p, .plain-head p { margin: 0; font-size: 13px; }
   .plain-head p { color: var(--muted); }
+  .tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 1040px;
+    margin: 0;
+    padding: 14px 32px 0;
+  }
+  .tag {
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--ink);
+    padding: 2px 10px;
+    font-size: 12px;
+    line-height: 1.6;
+  }
+  .tag:hover { border-color: var(--accent); color: var(--accent); }
   .content { max-width: 1040px; padding: 8px 32px 8px; }
   .content-label {
     display: flex;
@@ -438,7 +469,7 @@
     search { margin-left: 0; width: 100%; }
     .shell { grid-template-columns: 1fr; grid-template-rows: 40vh minmax(0, 1fr); }
     nav[aria-label="投稿一覧"] { border-right: 0; border-bottom: 1px solid var(--line); }
-    .hero-copy, .plain-head, .content, .skipped { padding-left: 16px; padding-right: 16px; }
+    .hero-copy, .plain-head, .tags, .content, .skipped { padding-left: 16px; padding-right: 16px; }
     .player { grid-template-columns: 1fr; }
     .clips { max-height: 180px; }
   }
@@ -460,7 +491,7 @@
   </div>
   <search>
     <label for="q">検索</label>
-    <input id="q" type="search" placeholder="タイトル・本文" autocomplete="off" spellcheck="false">
+    <input id="q" type="search" placeholder="タイトル・タグ・本文" autocomplete="off" spellcheck="false">
     <p id="hit-count"></p>
   </search>
 </header>
@@ -490,7 +521,7 @@
   </div>
 </dialog>
 <template id="head-tpl"><p class="month-head"></p></template>
-<template id="row-tpl"><div class="row" role="button"><span class="cover"><img alt="" width="56" height="56" decoding="async"><span class="play" hidden>▶</span></span><span class="meta"><span class="title-line"><span class="post-id"></span><span class="title"></span></span><span class="sub-line"><span class="sub"></span><span class="complete" hidden>complete</span></span></span></div></template>
+<template id="row-tpl"><div class="row" role="button"><span class="cover"><img alt="" width="56" height="56" decoding="async"><span class="play" hidden>▶</span></span><span class="meta"><span class="title-line"><span class="post-id"></span><span class="title"></span></span><span class="sub-line"><span class="sub"></span><span class="likes" hidden></span><span class="complete" hidden>complete</span></span></span></div></template>
 <div id="sprite-plyr" hidden>__PLYR_SPRITE__</div>
 <script id="catalog" type="application/json">__CATALOG_JSON__</script>
 <script src="viewer/vendor/viewer.min.js"></script>
@@ -501,6 +532,7 @@
   const ROW_H = 72;
   const HEAD_H = 36;
   const CATALOG = JSON.parse(document.getElementById("catalog").textContent);
+  const POSTS = new Map(CATALOG.posts.map((post) => [post.id, post]));
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const q = document.getElementById("q");
   const hit = document.getElementById("hit-count");
@@ -608,8 +640,25 @@
     const sub = document.createElement("p");
     sub.textContent = statLine(counts.images, counts.videos, post.posted_at, post.skipped);
     line.append(sub);
+    const likes = likesMark(post.likes_count);
+    if (likes) line.append(likes);
     if (post.complete) line.append(completeMark());
     return line;
+  }
+
+  function likesLabel(count) {
+    if (typeof count !== "number" || !Number.isFinite(count) || count < 0) return "";
+    return "★" + Math.trunc(count).toLocaleString("ja-JP");
+  }
+
+  function likesMark(count) {
+    const label = likesLabel(count);
+    if (!label) return null;
+    const mark = document.createElement("span");
+    mark.className = "likes";
+    mark.textContent = label;
+    mark.setAttribute("aria-label", "お気に入り " + label.slice(1));
+    return mark;
   }
 
   function statLine(images, videos, postedAt, skipped) {
@@ -710,6 +759,7 @@
       ? CATALOG.posts.filter((post) =>
           (post.id || "").toLowerCase().includes(query) ||
           (post.title || "").toLocaleLowerCase().includes(query) ||
+          (post.tags || []).some((tag) => String(tag).toLocaleLowerCase().includes(query)) ||
           (post.snippet || "").toLocaleLowerCase().includes(query))
       : CATALOG.posts.slice();
     hit.textContent = state.filtered.length.toLocaleString("ja-JP") + " / " + CATALOG.posts.length.toLocaleString("ja-JP");
@@ -744,6 +794,12 @@
     el.querySelector(".complete").hidden = !post.complete;
     el.querySelector(".title").textContent = post.title || "無題";
     el.querySelector(".sub").textContent = formatDate(post.posted_at);
+    const likes = el.querySelector(".likes");
+    const label = likesLabel(post.likes_count);
+    likes.hidden = !label;
+    likes.textContent = label;
+    if (label) likes.setAttribute("aria-label", "お気に入り " + label.slice(1));
+    else likes.removeAttribute("aria-label");
     const img = el.querySelector("img");
     const cover = post.cover || PLACEHOLDER;
     if (img.dataset.current !== cover) {
@@ -966,6 +1022,11 @@
     state.images = [];
     detail.replaceChildren();
     detail.scrollTop = 0;
+    const summary = POSTS.get(post.id);
+    if (summary) {
+      post.tags = Array.isArray(summary.tags) ? summary.tags : [];
+      post.likes_count = summary.likes_count;
+    }
 
     const counts = countMedia(post);
     indexImages(post);
@@ -993,6 +1054,8 @@
       head.append(postTitleLine(post), statLineBlock(counts, post));
       detail.append(head);
     }
+    const tags = tagRow(post.tags);
+    if (tags) detail.append(tags);
 
     for (const content of post.contents || []) {
       const section = document.createElement("section");
@@ -1105,6 +1168,26 @@
 
   function postUrl(id) {
     return "https://fantia.jp/posts/" + encodeURIComponent(id || "");
+  }
+
+  function tagRow(tags) {
+    if (!Array.isArray(tags) || !tags.length) return null;
+    const row = document.createElement("div");
+    row.className = "tags";
+    for (const name of tags) {
+      const text = String(name || "").trim();
+      if (!text) continue;
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "tag";
+      chip.textContent = text;
+      chip.addEventListener("click", () => {
+        q.value = text;
+        q.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      row.append(chip);
+    }
+    return row.childNodes.length ? row : null;
   }
 
   function postTitleLine(post) {

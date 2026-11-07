@@ -457,10 +457,7 @@ def test_metadata_retains_local_only_media(tmp_path: Path) -> None:
         downloader._write_metadata(post_dir, info, {"id": 20}, planned)
 
     payload = json.loads((post_dir / "metadata.json").read_text(encoding="utf-8"))
-    assert payload["skipped_contents"] == [
-        {"content_id": "200", "status": "uncatchable", "kind": "locked"}
-    ]
-    assert "text" not in payload["skipped_contents"][0]
+    assert payload["skipped_contents"] == []
     by_content = {c["content_id"]: c for c in payload["contents"]}
     assert by_content["100"]["files"][0]["availability"] == "current"
     retained_content = by_content["200"]
@@ -515,7 +512,17 @@ def test_metadata_keeps_content_text(tmp_path: Path) -> None:
         fanclub_id="10",
         fanclub_name="club",
     )
-    payload = write(PostInfo(**base, media=[media], contents=[visible]))
+    payload = write(
+        PostInfo(
+            **base,
+            media=[media],
+            contents=[visible],
+            tags=["夏", "海"],
+            likes_count=3,
+        )
+    )
+    assert payload["tags"] == ["夏", "海"]
+    assert payload["likes_count"] == 3
     content = payload["contents"][0]
     assert content["text"] == "hello\n[image:99]"
     assert content["text_source"] == "current"
@@ -555,8 +562,8 @@ def test_metadata_keeps_content_text(tmp_path: Path) -> None:
     assert content["text"] == "hello\n[image:99]"
     assert content["text_source"] == "retained"
     assert content["files"] == []
-    assert "text" not in payload["skipped_contents"][0]
-    assert payload["skipped_contents"][0]["title"] == "日記"
+    assert content["title"] == "日記"
+    assert payload["skipped_contents"] == []
 
     payload = write(PostInfo(**base))
     content = payload["contents"][0]

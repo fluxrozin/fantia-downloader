@@ -20,7 +20,7 @@ from typing import Iterable, TextIO
 
 logger = logging.getLogger(__name__)
 
-_VIEWER_VERSION = 9
+_VIEWER_VERSION = 10
 _IGNORED_LOCAL_NAMES = frozenset({"thumbs.db", "ehthumbs.db"})
 _THUMB_EDGE = 480
 _THUMB_QUALITY = 75
@@ -142,6 +142,8 @@ def rebuild_fanclub_viewer(
                 "images": item["images"],
                 "videos": item["videos"],
                 "snippet": item["snippet"],
+                "tags": item["tags"],
+                "likes_count": item["likes_count"],
                 "complete": item["complete"],
             }
             for item in built
@@ -298,7 +300,6 @@ def _build_post(
     thumb_names: set[str] = set()
     texts: list[str] = []
     content_flags: list[bool] = []
-    skipped_ids = _skipped_ids(meta)
     for content in meta.get("contents") or []:
         if not isinstance(content, dict):
             continue
@@ -366,14 +367,7 @@ def _build_post(
         if not text.strip() and not files_out:
             continue
         content_flags.append(
-            _content_is_complete(
-                post_dir,
-                content,
-                content_id=content_id,
-                text=text,
-                files_out=files_out,
-                skipped_ids=skipped_ids,
-            )
+            _content_is_complete(post_dir, files_out)
         )
         content_entry: dict = {
             "content_id": content_id,
@@ -406,6 +400,7 @@ def _build_post(
         "snippet": _snippet(texts),
         "fanclub_name": str(meta.get("fanclub_name") or ""),
         "complete": post_complete,
+        **_catalog_stats(meta),
     }
     return catalog_entry, payload, thumb_names
 
@@ -474,6 +469,7 @@ def _reuse_post(
         "snippet": _snippet(texts),
         "fanclub_name": str(meta.get("fanclub_name") or ""),
         "complete": bool(payload.get("complete")),
+        **_catalog_stats(meta),
     }
     return entry, thumb_names
 
@@ -542,14 +538,26 @@ def _cover_choice(meta: dict, files_by_name: dict[str, dict]) -> tuple[str | Non
     return None, False
 
 
+def _represented_content_ids(meta: dict) -> set[str]:
+    found: set[str] = set()
+    for content in meta.get("contents") or []:
+        if isinstance(content, dict) and content.get("content_id"):
+            found.add(str(content["content_id"]))
+    return found
+
+
 def _skipped_payload(meta: dict) -> dict:
+    """contents に既にある ID は件数に足さない。古い metadata の二重記録を隠す。"""
+    present = _represented_content_ids(meta)
     counts = {"locked": 0, "expired": 0, "unknown": 0}
     items: list[dict] = []
     for item in meta.get("skipped_contents") or []:
         if not isinstance(item, dict):
             continue
-        kind = str(item.get("kind") or "")
         content_id = str(item.get("content_id") or "")
+        if content_id and content_id in present:
+            continue
+        kind = str(item.get("kind") or "")
         if kind in counts:
             counts[kind] += 1
         if content_id and content_id != "post-body":
@@ -561,46 +569,8 @@ def _skipped_payload(meta: dict) -> dict:
     return {**counts, "items": items}
 
 
-def _skipped_ids(meta: dict) -> set[str]:
-    found: set[str] = set()
-    for item in meta.get("skipped_contents") or []:
-        if isinstance(item, dict) and item.get("content_id"):
-            found.add(str(item["content_id"]))
-    return found
-
-
-def _content_is_complete(
-    post_dir: Path,
-    raw: dict,
-    *,
-    content_id: str,
-    text: str,
-    files_out: list[dict],
-    skipped_ids: set[str],
-) -> bool:
-    """手元だけで内容が揃い、今回の応答から欠けていない。"""
-    if content_id in skipped_ids:
-        return False
-    kind = str(raw.get("kind") or "visible")
-    if kind != "visible":
-        return False
-    if str(raw.get("text_source") or "") == "retained":
-        return False
-    if not text.strip() and not files_out:
-        return False
-    current_names = {
-        str(item.get("local_filename") or "")
-        for item in raw.get("files") or []
-        if isinstance(item, dict) and str(item.get("availability") or "") != "local_only"
-    }
-    for item in raw.get("files") or []:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("availability") or "") != "local_only":
-            continue
-        if str(item.get("local_filename") or "") in current_names:
-            continue
-        return False
+def _content_is_complete(post_dir: Path, files_out: list[dict]) -> bool:
+    """載っているファイルがすべてディスクにある。"""
     for item in files_out:
         if not (post_dir / str(item["name"])).is_file():
             return False
@@ -608,13 +578,43 @@ def _content_is_complete(
 
 
 def _post_is_complete(meta: dict, content_flags: list[bool]) -> bool:
-    """投稿の中身がすべて揃い、飛ばしたコンテンツが無い。"""
+    """手元の中身が揃い、一度も取れていないコンテンツが無い。"""
     skipped = _skipped_payload(meta)
     if skipped["locked"] or skipped["expired"] or skipped["unknown"]:
         return False
     if not content_flags:
         return False
     return all(content_flags)
+
+
+def _catalog_stats(meta: dict) -> dict:
+    """一覧に出すタグ名とお気に入り数。古い metadata にはキーが無い。"""
+    return {
+        "tags": _tag_names(meta.get("tags")),
+        "likes_count": _likes_count(meta.get("likes_count")),
+    }
+
+
+def _tag_names(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def _likes_count(raw: object) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return None
+    return raw
 
 
 def _snippet(texts: list[str]) -> str:
