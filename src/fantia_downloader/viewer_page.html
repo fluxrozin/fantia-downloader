@@ -760,7 +760,7 @@
           (post.id || "").toLowerCase().includes(query) ||
           (post.title || "").toLocaleLowerCase().includes(query) ||
           (post.tags || []).some((tag) => String(tag).toLocaleLowerCase().includes(query)) ||
-          (post.snippet || "").toLocaleLowerCase().includes(query))
+          (post.text || "").toLocaleLowerCase().includes(query))
       : CATALOG.posts.slice();
     hit.textContent = state.filtered.length.toLocaleString("ja-JP") + " / " + CATALOG.posts.length.toLocaleString("ja-JP");
     buildLayout();

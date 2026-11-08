@@ -311,7 +311,7 @@ def test_rebuild_writes_light_catalog_and_post_script(tmp_path: Path) -> None:
     assert older["images"] == 1
     assert older["videos"] == 3
     assert older["cover"] == "viewer/thumbs/20/100_1.jpg"
-    assert older["snippet"] == "本文 です"
+    assert older["text"] == "本文 です"
     assert "post_99.js" not in {path.name for path in (fanclub / "viewer").glob("post_*.js")}
     assert not thumb_orphan.exists()
 
@@ -334,6 +334,100 @@ def test_rebuild_writes_light_catalog_and_post_script(tmp_path: Path) -> None:
     assert "url" not in by_name["100_1.png"]
     with Image.open(fanclub / "viewer" / "thumbs" / "20" / "100_1.jpg") as im:
         assert im.size == (480, 384)
+    texts = json.loads((fanclub / "texts.json").read_text(encoding="utf-8"))
+    assert [post["id"] for post in texts["posts"]] == ["21", "20"]
+    assert texts["posts"][1]["contents"][0]["text"] == "本文 [image:1] です"
+
+
+def test_texts_json_keeps_titles_and_catalog_searches_full_body(tmp_path: Path) -> None:
+    fanclub = tmp_path / "fanclub_10"
+    body = ("あ" * 100) + "\n検索語\n[image:9]\n続き"
+    post = fanclub / "post_20"
+    post.mkdir(parents=True)
+    (post / "metadata.json").write_text(
+        json.dumps(
+            {
+                "title": "投稿タイトル",
+                "posted_at": "2024-03-12T00:00:00+09:00",
+                "fanclub_name": "Club",
+                "contents": [
+                    {
+                        "content_id": "100",
+                        "category": "photo_gallery",
+                        "title": "ギャラリー",
+                        "text": "   ",
+                        "files": [],
+                    },
+                    {
+                        "content_id": "post-body",
+                        "category": "blog",
+                        "title": "post-body",
+                        "text": body,
+                        "files": [],
+                    },
+                    {
+                        "content_id": "200",
+                        "category": "file",
+                        "title": "",
+                        "text": "",
+                        "files": [],
+                    },
+                    {
+                        "content_id": "400",
+                        "category": "blog",
+                        "title": "",
+                        "kind": "retained",
+                        "text": "",
+                        "files": [],
+                    },
+                ],
+                "skipped_contents": [
+                    {
+                        "content_id": "100",
+                        "status": "expired",
+                        "kind": "expired",
+                        "title": "重なり",
+                    },
+                    {
+                        "content_id": "300",
+                        "status": "expired",
+                        "kind": "expired",
+                        "title": "期間限定",
+                    },
+                    {"content_id": "301", "status": "plan_only", "kind": "locked"},
+                    {
+                        "content_id": "302",
+                        "status": "",
+                        "kind": "unknown",
+                        "title": "post-body",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rebuild_fanclub_viewer(fanclub)
+    html = (fanclub / "index.html").read_text(encoding="utf-8")
+    assert "post.text" in html
+    assert "post.snippet" not in html
+    catalog = _catalog(html)
+    search_text = catalog["posts"][0]["text"]
+    assert "検索語" in search_text
+    assert search_text.startswith("あ" * 100)
+    assert "[image:" not in search_text
+    saved = json.loads((fanclub / "texts.json").read_text(encoding="utf-8"))
+    assert saved["fanclub_id"] == "10"
+    assert saved["fanclub_name"] == "Club"
+    contents = saved["posts"][0]["contents"]
+    assert contents == [
+        {"content_id": "post-body", "text": body},
+        {"content_id": "100", "title": "ギャラリー"},
+        {"content_id": "400", "kind": "retained"},
+        {"content_id": "300", "title": "期間限定", "kind": "expired"},
+        {"content_id": "301", "kind": "locked"},
+        {"content_id": "302", "kind": "unknown"},
+    ]
 
 
 def test_rebuild_skips_fresh_script_and_thumb(tmp_path: Path) -> None:

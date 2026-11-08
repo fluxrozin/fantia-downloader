@@ -164,6 +164,7 @@ downloads/
   fantia-archive.sqlite
   fanclub_12345/
     index.html
+    texts.json
     viewer/
       post_67890.js
       thumbs/67890/100_1.jpg
@@ -176,6 +177,8 @@ downloads/
 
 `index.html` をブラウザで開く。サーバーは不要である。ファンクラブ名、投稿日時、本文、画像、動画をそのフォルダだけで閲覧できる。投稿を数千件にしても、一覧は画面内の行だけを描画する。日付は日本時間で `2025年7月30日(水)` と出す。API が `Mon, 01 Jan 2024 00:00:00 +0900` のような文字列でも、同じ形に直す。
 
+`texts.json` は `index.html` と同じ階層に置く。投稿のタイトルと、コンテンツごとのタイトル・本文を、一覧と同じ順でまとめる。本文は `metadata.json` のままで、`[image:…]` も残す。空のタイトルと、空白だけの本文は書かない。タイトルが `post-body` のときも書かない。期限切れ・権限不足・不明・引き継ぎのコンテンツは、本文が無くても残し、`kind` を付ける。`skipped_contents` にあるものも同じ並びに足す。すでに `contents` へ入っている ID は重ねない。検索用に `index.html` へ入れる本文は、画像マーカーを除いて空白を畳んだ全文である。画面に出す本文は `viewer/post_{id}.js` の全文である。
+
 一覧は新しい順で、月ごとに見出しを付ける。同じ日時は投稿 ID の大きい順、日付を読めない投稿は末尾の「日付なし」に置く。投稿 ID は一覧のタイトル横と、本文見出しの脇に出す。本文側の ID は `https://fantia.jp/posts/{id}` を別タブで開く。検索は投稿 ID にも当たる。
 
 投稿リードの本文は各投稿の先頭に置く。その内部 ID `post-body` は画面に出さない。それ以外のコンテンツは、見出しの脇にコンテンツ ID を出す。権限不足などの ID は本文の下の件数に添える。カバー画像が無い投稿は、左の一覧に画像のプレースホルダを出す。
@@ -184,7 +187,7 @@ downloads/
 
 | 操作 | 結果 |
 | --- | --- |
-| 検索欄 | 投稿 ID、タイトル、タグ、本文の先頭約80字を絞り込む |
+| 検索欄 | 投稿 ID、タイトル、タグ、本文全体を絞り込む |
 | 年月 | その月の先頭投稿へ移動する |
 | 一覧にフォーカスして J / K または ↑ / ↓ | 前後の投稿を開く |
 | 画像クリック | 元ファイルを Viewer.js で拡大する。ホイールで拡大縮小でき、ファイル名、ファイルサイズ、ピクセル数を出す。← / → で移動し、Esc か背景クリックで閉じる |
@@ -197,7 +200,7 @@ downloads/
 
 タグとお気に入り数は投稿詳細 API の `tags` と `likes_count` である。お気に入り数は一覧と本文の日付の横に `★4` のような枠付きで出す。タグは本文の上に並べ、押すとそのタグで絞り込む。`metadata.json` にまだ無い投稿では出さない。
 
-画像の一覧、グリッド、本文中の画像は長辺 480px の JPEG サムネイルである。拡大したときだけ元ファイルを表示する。`metadata.json` が無い投稿は一覧に出ない。`--no-metadata` の保存先ではビューワーを組み立てられない。`--dry-run` では `index.html` を書かない。
+画像の一覧、グリッド、本文中の画像は長辺 480px の JPEG サムネイルである。拡大したときだけ元ファイルを表示する。`metadata.json` が無い投稿は一覧に出ない。`--no-metadata` の保存先ではビューワーを組み立てられない。`--dry-run` では `index.html` と `texts.json` を書かない。
 
 ファンクラブフォルダだけをコピーすれば、ビューワーも一緒に移動する。`viewer/` を消しても、次回のダウンロードか `migrate` で作り直す。
 
@@ -396,6 +399,7 @@ uv run fantia-downloader https://fantia.jp/fanclubs/12345 --cookies-from-browser
   fantia-archive.sqlite
   fanclub_{fanclub_id}/
     index.html
+    texts.json
     viewer/post_{post_id}.js
     viewer/thumbs/{post_id}/{stem}.jpg
     viewer/vendor/
@@ -527,7 +531,7 @@ ID は数字だけである。表示名やタイトルが変わってもディ�
 3. `/fanclubs/{id}/posts?page=N` の HTML から投稿 ID を集める。空ページ、既出の ID、または `--max-pages` で終わる
 4. `/api/v1/posts/{id}` から `post_contents` を取る。CSRF は再利用し、403 のときだけ取り直して1回再試行する
 5. 安定 ID のパスへ保存し、SQLite にパス・サイズ・sha256 を記録する
-6. `metadata.json` を書き、最後にそのファンクラブの `index.html` を作り直す
+6. `metadata.json` を書き、最後にそのファンクラブの `index.html` と `texts.json` を作り直す
 
 中断しても、そこまでに保存したファンクラブのビューワーは更新する。
 

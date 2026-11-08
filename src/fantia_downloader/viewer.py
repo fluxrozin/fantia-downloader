@@ -2,6 +2,7 @@
 
 `file://` では fetch と ES Modules が使えない。一覧は index.html に埋め込み、
 投稿本文は通常の script として `viewer/post_{id}.js` を後から読む。
+検索用の本文は一覧へ全文で入れる。タイトルと本文の写しは texts.json にまとめる。
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ _POST_DIR_RE = re.compile(r"^post_(\d+)$")
 _FANCLUB_DIR_RE = re.compile(r"^fanclub_(\d+)$")
 _IMAGE_MARKER_RE = re.compile(r"\[image:[^\]]*\]")
 _WHITESPACE_RE = re.compile(r"\s+")
+_TEXT_KINDS = frozenset({"locked", "expired", "unknown", "retained"})
 
 _IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"})
 _NATIVE_VIDEO_EXTS = frozenset({".mp4", ".m4v", ".webm"})
@@ -91,12 +93,13 @@ def rebuild_fanclub_viewer(
     *,
     progress_stream: TextIO | None = None,
 ) -> int:
-    """1ファンクラブ分の index.html、投稿スクリプト、サムネイルを書く。"""
+    """1ファンクラブ分の index.html、texts.json、投稿スクリプト、サムネイルを書く。"""
     match = _FANCLUB_DIR_RE.fullmatch(fanclub_dir.name)
     if match is None:
         raise ValueError(f"ファンクラブディレクトリではない: {fanclub_dir.name}")
     fanclub_id = match.group(1)
     built: list[dict] = []
+    text_posts: list[dict] = []
     keep_ids: set[str] = set()
     readable: list[tuple[Path, Path, dict]] = []
     for post_dir in _post_dirs(fanclub_dir):
@@ -123,8 +126,10 @@ def rebuild_fanclub_viewer(
             keep_ids.add(post_id)
             _prune_thumbs(fanclub_dir / "viewer" / "thumbs" / post_id, thumb_names)
             built.append(entry)
+            text_posts.append(_text_post(post_id, meta))
 
     built.sort(key=_catalog_sort_key, reverse=True)
+    text_posts.sort(key=_catalog_sort_key, reverse=True)
     fanclub_name = next(
         (str(item["fanclub_name"]) for item in built if item.get("fanclub_name")),
         f"ファンクラブ {fanclub_id}",
@@ -141,7 +146,7 @@ def rebuild_fanclub_viewer(
                 "video_cover": item["video_cover"],
                 "images": item["images"],
                 "videos": item["videos"],
-                "snippet": item["snippet"],
+                "text": item["text"],
                 "tags": item["tags"],
                 "likes_count": item["likes_count"],
                 "complete": item["complete"],
@@ -153,6 +158,7 @@ def rebuild_fanclub_viewer(
     _install_vendor(fanclub_dir)
     page = _render_page(catalog)
     _atomic_text(fanclub_dir / "index.html", page)
+    _atomic_text(fanclub_dir / "texts.json", _render_texts(fanclub_id, fanclub_name, text_posts))
     return len(built)
 
 
@@ -397,7 +403,7 @@ def _build_post(
         "video_cover": video_cover,
         "images": images,
         "videos": videos,
-        "snippet": _snippet(texts),
+        "text": _search_text(texts),
         "fanclub_name": str(meta.get("fanclub_name") or ""),
         "complete": post_complete,
         **_catalog_stats(meta),
@@ -466,7 +472,7 @@ def _reuse_post(
         "video_cover": video_cover,
         "images": images,
         "videos": videos,
-        "snippet": _snippet(texts),
+        "text": _search_text(texts),
         "fanclub_name": str(meta.get("fanclub_name") or ""),
         "complete": bool(payload.get("complete")),
         **_catalog_stats(meta),
@@ -617,10 +623,82 @@ def _likes_count(raw: object) -> int | None:
     return raw
 
 
-def _snippet(texts: list[str]) -> str:
+def _search_text(texts: list[str]) -> str:
+    """検索用に、画像マーカーを除いて空白を畳んだ全文を返す。"""
     merged = _IMAGE_MARKER_RE.sub(" ", "\n".join(texts))
-    collapsed = _WHITESPACE_RE.sub(" ", merged).strip()
-    return collapsed[:80]
+    return _WHITESPACE_RE.sub(" ", merged).strip()
+
+
+def _text_post(post_id: str, meta: dict) -> dict:
+    """texts.json の投稿1件。空のタイトルと空白だけの本文は省く。
+
+    期限切れ・権限不足・不明・引き継ぎは、本文が無くてもコンテンツとして残す。
+    skipped_contents のうち contents に無い ID も同じ並びに足す。
+    """
+    contents: list[dict] = []
+    for content in meta.get("contents") or []:
+        if not isinstance(content, dict):
+            continue
+        item = _text_content(content)
+        if item is not None:
+            contents.append(item)
+    present = {item["content_id"] for item in contents if item["content_id"]}
+    for skipped in meta.get("skipped_contents") or []:
+        if not isinstance(skipped, dict):
+            continue
+        content_id = str(skipped.get("content_id") or "")
+        if content_id and content_id in present:
+            continue
+        item = _text_content(skipped)
+        if item is None:
+            continue
+        contents.append(item)
+        if content_id:
+            present.add(content_id)
+    contents.sort(key=lambda item: item["content_id"] != "post-body")
+    return {
+        "id": post_id,
+        "title": str(meta.get("title") or ""),
+        "posted_at": str(meta.get("posted_at") or ""),
+        "contents": contents,
+    }
+
+
+def _text_content(content: dict) -> dict | None:
+    """タイトル・本文・期限切れなどの印があるコンテンツだけを返す。"""
+    title = str(content.get("title") or "").strip()
+    if title == "post-body":
+        title = ""
+    text = str(content.get("text") or "")
+    kind = str(content.get("kind") or "")
+    marked = kind in _TEXT_KINDS
+    if not title and not text.strip() and not marked:
+        return None
+    item: dict = {"content_id": str(content.get("content_id") or "")}
+    if title:
+        item["title"] = title
+    if text.strip():
+        item["text"] = text
+    if marked:
+        item["kind"] = kind
+    return item
+
+
+def _render_texts(fanclub_id: str, fanclub_name: str, posts: list[dict]) -> str:
+    payload = {
+        "fanclub_id": fanclub_id,
+        "fanclub_name": fanclub_name,
+        "posts": [
+            {
+                "id": item["id"],
+                "title": item["title"],
+                "posted_at": item["posted_at"],
+                "contents": item["contents"],
+            }
+            for item in posts
+        ],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
 
 def _unique_files(files: list) -> list[dict]:
