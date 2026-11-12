@@ -541,8 +541,13 @@ def test_metadata_keeps_content_text(tmp_path: Path) -> None:
     )
     payload = write(PostInfo(**base, media=[media], contents=[cleared]))
     assert "text" not in payload["contents"][0]
+    cleared_revision = payload["contents"][0]["revisions"][0]
+    assert cleared_revision["title"] == "日記"
+    assert cleared_revision["text"] == "hello\n[image:99]"
+    assert cleared_revision["recorded_at"]
 
     payload = write(PostInfo(**base, media=[media], contents=[visible]))
+    assert "revisions" not in payload["contents"][0]
     locked = PostInfo(
         **base,
         media=[],
@@ -575,6 +580,72 @@ def test_metadata_keeps_content_text(tmp_path: Path) -> None:
     assert payload["skipped_contents"] == []
 
 
+def test_metadata_keeps_replaced_title_and_text(tmp_path: Path) -> None:
+    """変わった投稿タイトルと本文だけを履歴に残す。"""
+    post_dir = stable_post_dir(tmp_path, "10", "20")
+    post_dir.mkdir(parents=True)
+    content = PostContent(
+        content_id="post-body",
+        category="blog",
+        title="",
+        visible_status="visible",
+        kind=VisibilityKind.VISIBLE,
+        text="最初の本文",
+    )
+
+    def write(info: PostInfo) -> dict:
+        with ArchiveDb(tmp_path) as db:
+            downloader = PostDownloader(
+                client=None,  # type: ignore[arg-type]
+                output_dir=tmp_path,
+                archive_db=db,
+                dry_run=True,
+                check_remote_meta=False,
+            )
+            downloader._write_metadata(post_dir, info, {"id": 20}, [])
+        return json.loads((post_dir / "metadata.json").read_text(encoding="utf-8"))
+
+    base = dict(post_id="20", posted_at="", fanclub_id="10", fanclub_name="club")
+    payload = write(PostInfo(**base, title="旧題", contents=[content]))
+    assert "title_history" not in payload
+    assert "revisions" not in payload["contents"][0]
+
+    payload = write(PostInfo(**base, title="旧題", contents=[content]))
+    assert "title_history" not in payload
+    assert "revisions" not in payload["contents"][0]
+
+    renamed = PostContent(
+        content_id="post-body",
+        category="blog",
+        title="節",
+        visible_status="visible",
+        kind=VisibilityKind.VISIBLE,
+        text="次の本文",
+    )
+    payload = write(PostInfo(**base, title="新題", contents=[renamed]))
+    assert payload["title"] == "新題"
+    assert payload["title_history"][0]["title"] == "旧題"
+    assert payload["title_history"][0]["recorded_at"]
+    revision = payload["contents"][0]["revisions"][0]
+    assert revision["text"] == "最初の本文"
+    assert "title" not in revision
+    assert payload["contents"][0]["title"] == "節"
+    assert payload["contents"][0]["text"] == "次の本文"
+
+    payload = write(PostInfo(**base, title="新題", contents=[renamed]))
+    assert len(payload["title_history"]) == 1
+    assert len(payload["contents"][0]["revisions"]) == 1
+
+    payload = write(PostInfo(**base, title="旧題", contents=[content]))
+    assert [item["title"] for item in payload["title_history"]] == ["旧題", "新題"]
+    assert payload["title"] == "旧題"
+    assert [item["text"] for item in payload["contents"][0]["revisions"]] == [
+        "最初の本文",
+        "次の本文",
+    ]
+    assert "text" in payload["contents"][0]
+
+
 def test_migrate_keeps_content_text(tmp_path: Path) -> None:
     post_dir = stable_post_dir(tmp_path, "10", "20")
     post_dir.mkdir(parents=True)
@@ -584,6 +655,9 @@ def test_migrate_keeps_content_text(tmp_path: Path) -> None:
             {
                 "post_id": "20",
                 "title": "t",
+                "title_history": [
+                    {"title": "旧題", "recorded_at": "2026-01-01T00:00:00+00:00"}
+                ],
                 "fanclub_id": "10",
                 "fanclub_name": "club",
                 "skipped_contents": [],
@@ -596,6 +670,12 @@ def test_migrate_keeps_content_text(tmp_path: Path) -> None:
                         "kind": "visible",
                         "text": "本文\n[image:9]",
                         "text_source": "current",
+                        "revisions": [
+                            {
+                                "text": "古い本文",
+                                "recorded_at": "2026-01-01T00:00:00+00:00",
+                            }
+                        ],
                         "files": [
                             {
                                 "file_id": "9",
@@ -617,6 +697,8 @@ def test_migrate_keeps_content_text(tmp_path: Path) -> None:
     assert content["text"] == "本文\n[image:9]"
     assert content["text_source"] == "current"
     assert content["title"] == "日記"
+    assert content["revisions"][0]["text"] == "古い本文"
+    assert payload["title_history"][0]["title"] == "旧題"
     assert content["files"][0]["relative_path"] == "fanclub_10/post_20/100_9.jpg"
     assert content["files"][0]["url"] == "https://fantia.jp/a.jpg"
 

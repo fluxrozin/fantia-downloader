@@ -430,6 +430,54 @@ def test_texts_json_keeps_titles_and_catalog_searches_full_body(tmp_path: Path) 
     ]
 
 
+def test_texts_json_keeps_replaced_title_and_body(tmp_path: Path) -> None:
+    fanclub = tmp_path / "fanclub_10"
+    post = fanclub / "post_20"
+    post.mkdir(parents=True)
+    (post / "metadata.json").write_text(
+        json.dumps(
+            {
+                "title": "新しい題",
+                "title_history": [
+                    {"title": "古い題", "recorded_at": "2026-01-01T00:00:00+00:00"}
+                ],
+                "posted_at": "2024-03-12T00:00:00+09:00",
+                "fanclub_name": "Club",
+                "contents": [
+                    {
+                        "content_id": "post-body",
+                        "category": "blog",
+                        "title": "",
+                        "text": "新しい本文",
+                        "revisions": [
+                            {
+                                "text": "古い本文の検索語",
+                                "recorded_at": "2026-01-01T00:00:00+00:00",
+                            }
+                        ],
+                        "files": [],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rebuild_fanclub_viewer(fanclub)
+    html = (fanclub / "index.html").read_text(encoding="utf-8")
+    assert "以前のタイトル" in html
+    assert "以前の本文" in html
+    catalog = _catalog(html)
+    assert "古い本文の検索語" in catalog["posts"][0]["text"]
+    assert "古い題" in catalog["posts"][0]["text"]
+    payload = _payload((fanclub / "viewer" / "post_20.js").read_text(encoding="utf-8"))
+    assert payload["title_history"][0]["title"] == "古い題"
+    assert payload["contents"][0]["revisions"][0]["text"] == "古い本文の検索語"
+    saved = json.loads((fanclub / "texts.json").read_text(encoding="utf-8"))
+    assert saved["posts"][0]["title_history"][0]["title"] == "古い題"
+    assert saved["posts"][0]["contents"][0]["revisions"][0]["text"] == "古い本文の検索語"
+
+
 def test_rebuild_skips_fresh_script_and_thumb(tmp_path: Path) -> None:
     fanclub = tmp_path / "fanclub_10"
     meta = _write_post(

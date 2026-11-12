@@ -428,7 +428,8 @@ def _assemble_contents(rows: list[dict], meta: dict) -> list[dict]:
             categories.get(content_id, ""),
         )
         text = entry.get("text") or ""
-        if not entry["files"] and not str(text).strip():
+        revisions = entry.get("revisions") or []
+        if not entry["files"] and not str(text).strip() and not revisions:
             continue
         assembled.append(entry)
     return assembled
@@ -478,6 +479,11 @@ def _content_entry(
             entry["text"] = text
             source = prior.get("text_source")
             entry["text_source"] = source if source in {"current", "retained"} else "retained"
+        revisions = prior.get("revisions")
+        if isinstance(revisions, list):
+            kept = [item for item in revisions if isinstance(item, dict)]
+            if kept:
+                entry["revisions"] = kept
     return entry
 
 

@@ -440,6 +440,11 @@
   .skipped, .expired-note { margin: 8px 0 28px; color: var(--muted); font-size: 13px; }
   .skipped { padding: 0 32px; }
   .expired-note { margin-top: 0; }
+  .history { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+  .title-history { max-width: 1040px; margin: 0; padding: 12px 32px 0; }
+  .history summary { cursor: pointer; }
+  .history-meta { margin: 12px 0 4px; }
+  .history .prose { margin-top: 8px; font-size: 14px; }
   dialog { border: 0; padding: 0; background: transparent; overflow: visible; }
   dialog::backdrop { background: rgba(28, 27, 25, 0.72); }
   #theater {
@@ -1056,6 +1061,8 @@
     }
     const tags = tagRow(post.tags);
     if (tags) detail.append(tags);
+    const formerTitles = renderTitleHistory(post);
+    if (formerTitles) detail.append(formerTitles);
 
     for (const content of post.contents || []) {
       const section = document.createElement("section");
@@ -1076,6 +1083,8 @@
         if (file.kind === "file") section.append(fileCard(file));
       }
       if (content.text) section.append(renderProse(content));
+      const former = renderRevisions(content);
+      if (former) section.append(former);
       if (section.childNodes.length) detail.append(section);
     }
 
@@ -1203,6 +1212,62 @@
     title.textContent = post.title || "無題";
     line.append(id, title);
     return line;
+  }
+
+  function historyEntries(items) {
+    if (!Array.isArray(items)) return [];
+    return items.filter((item) => {
+      if (!item || typeof item !== "object") return false;
+      const title = String(item.title || "").trim();
+      const text = String(item.text || "").trim();
+      return title || text;
+    });
+  }
+
+  function renderTitleHistory(post) {
+    const items = historyEntries(post.title_history).filter((item) => String(item.title || "").trim());
+    if (!items.length) return null;
+    const details = document.createElement("details");
+    details.className = "history title-history";
+    const summary = document.createElement("summary");
+    summary.textContent = "以前のタイトル " + items.length;
+    details.append(summary);
+    for (const item of items) {
+      const line = document.createElement("p");
+      line.textContent = String(item.title);
+      const recorded = String(item.recorded_at || "").trim();
+      if (recorded) {
+        line.textContent += " · " + recorded;
+      }
+      details.append(line);
+    }
+    return details;
+  }
+
+  function renderRevisions(content) {
+    const items = historyEntries(content.revisions);
+    if (!items.length) return null;
+    const details = document.createElement("details");
+    details.className = "history";
+    const summary = document.createElement("summary");
+    summary.textContent = "以前の本文 " + items.length;
+    details.append(summary);
+    for (const item of items) {
+      const block = document.createElement("div");
+      const title = String(item.title || "").trim();
+      const recorded = String(item.recorded_at || "").trim();
+      if (title || recorded) {
+        const meta = document.createElement("p");
+        meta.className = "history-meta";
+        meta.textContent = [title, recorded].filter(Boolean).join(" · ");
+        block.append(meta);
+      }
+      if (String(item.text || "").trim()) {
+        block.append(renderProse({ ...content, text: item.text }));
+      }
+      details.append(block);
+    }
+    return details;
   }
 
   function completeMark() {

@@ -17,6 +17,7 @@ from fantia_downloader.archive_db import (
     local_file_matches_record,
     relative_to_output,
     stable_post_dir,
+    utc_now_iso,
 )
 from fantia_downloader.client import FantiaClient
 from fantia_downloader.errors import (
@@ -422,10 +423,15 @@ class PostDownloader:
         ある過去取得分は local_only として同じコンテンツへ残す。
         本文は今回の応答を current とし、権限喪失などで応答に本文が無いときは
         直前の metadata.json から retained として引き継ぐ。
+        投稿タイトルと、コンテンツのタイトル・本文が変わったときは、変更前を
+        title_history と contents[].revisions に古い順で残す。同じ値の再取得では
+        増やさない。空の変更前は履歴にしない。
         skipped_contents は、今回 visible でなく、contents にファイルも本文も
         残らなかったコンテンツだけの権限ログである。
         """
-        priors = _load_prior_contents(post_dir)
+        prior_meta = _load_prior_meta(post_dir)
+        priors = prior_meta.contents
+        recorded_at = utc_now_iso()
         planned_by_key = {
             (media.content_id, media.file_id): (media, dest)
             for (media, dest), _exists in planned
@@ -467,6 +473,10 @@ class PostDownloader:
                 files=files,
             )
             _attach_text(entry, content.text, "current")
+            _attach_revisions(
+                entry,
+                _next_revisions(priors.get(content.content_id), content.title, content.text, recorded_at),
+            )
             add_entry(entry)
 
         for (media, dest), _exists in planned:
@@ -508,10 +518,15 @@ class PostDownloader:
                 kind=skipped.kind.value,
                 files=files,
             )
+            chosen_text = current_text if current_text.strip() else retained_text
             if current_text.strip():
                 _attach_text(entry, current_text, "current")
             else:
                 _attach_text(entry, retained_text, "retained")
+            _attach_revisions(
+                entry,
+                _next_revisions(prior, entry["title"], chosen_text, recorded_at),
+            )
             add_entry(entry)
 
         orphan_ids = sorted(
@@ -536,11 +551,20 @@ class PostDownloader:
                 files=files,
             )
             _attach_text(entry, text, "retained")
+            _attach_revisions(
+                entry,
+                _next_revisions(prior, entry["title"], text, recorded_at),
+            )
             add_entry(entry)
 
         payload = {
             "post_id": info.post_id,
             "title": info.title,
+        }
+        title_history = _next_title_history(prior_meta, info.title, recorded_at)
+        if title_history:
+            payload["title_history"] = title_history
+        payload.update({
             "posted_at": info.posted_at,
             "fanclub_id": info.fanclub_id,
             "fanclub_name": info.fanclub_name,
@@ -553,7 +577,7 @@ class PostDownloader:
             "tags": list(info.tags),
             "likes_count": info.likes_count,
             "raw_keys": sorted(raw_post.keys()),
-        }
+        })
         path = post_dir / "metadata.json"
         tmp = path.with_suffix(".json.part")
         text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
@@ -830,20 +854,28 @@ class _PriorContent:
     text: str = ""
     title: str = ""
     category: str = ""
+    revisions: tuple[dict, ...] = ()
 
 
-def _load_prior_contents(post_dir: Path) -> dict[str, _PriorContent]:
-    """直前の metadata.json から本文とコンテンツ属性を読む。"""
+@dataclass(frozen=True, slots=True)
+class _PriorMeta:
+    title: str = ""
+    title_history: tuple[dict, ...] = ()
+    contents: dict[str, _PriorContent] = field(default_factory=dict)
+
+
+def _load_prior_meta(post_dir: Path) -> _PriorMeta:
+    """直前の metadata.json から本文、タイトル、履歴を読む。"""
     path = post_dir / "metadata.json"
     if not path.is_file():
-        return {}
+        return _PriorMeta()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         logger.warning("既存 metadata.json を読めなかった: %s", path)
-        return {}
+        return _PriorMeta()
     if not isinstance(data, dict):
-        return {}
+        return _PriorMeta()
     found: dict[str, _PriorContent] = {}
     for content in data.get("contents") or []:
         if not isinstance(content, dict):
@@ -858,8 +890,106 @@ def _load_prior_contents(post_dir: Path) -> dict[str, _PriorContent]:
             text=text if isinstance(text, str) else "",
             title=title if isinstance(title, str) else "",
             category=category if isinstance(category, str) else "",
+            revisions=_clean_revisions(content.get("revisions")),
         )
-    return found
+    title = data.get("title")
+    return _PriorMeta(
+        title=title if isinstance(title, str) else "",
+        title_history=_clean_title_history(data.get("title_history")),
+        contents=found,
+    )
+
+
+def _norm_title(value: str) -> str:
+    title = value.strip()
+    if title == "post-body":
+        return ""
+    return title
+
+
+def _clean_title_history(raw: object) -> tuple[dict, ...]:
+    if not isinstance(raw, list):
+        return ()
+    cleaned: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        if not isinstance(title, str) or not _norm_title(title):
+            continue
+        entry = {"title": _norm_title(title)}
+        recorded_at = item.get("recorded_at")
+        if isinstance(recorded_at, str) and recorded_at.strip():
+            entry["recorded_at"] = recorded_at.strip()
+        cleaned.append(entry)
+    return tuple(cleaned)
+
+
+def _clean_revisions(raw: object) -> tuple[dict, ...]:
+    if not isinstance(raw, list):
+        return ()
+    cleaned: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        entry: dict = {}
+        title = item.get("title")
+        text = item.get("text")
+        if isinstance(title, str) and _norm_title(title):
+            entry["title"] = _norm_title(title)
+        if isinstance(text, str) and text.strip():
+            entry["text"] = text
+        if "title" not in entry and "text" not in entry:
+            continue
+        recorded_at = item.get("recorded_at")
+        if isinstance(recorded_at, str) and recorded_at.strip():
+            entry["recorded_at"] = recorded_at.strip()
+        cleaned.append(entry)
+    return tuple(cleaned)
+
+
+def _revision_matches(revision: dict, title: str, text: str) -> bool:
+    rev_title = _norm_title(str(revision.get("title") or ""))
+    rev_text = str(revision.get("text") or "").strip()
+    return rev_title == _norm_title(title) and rev_text == text.strip()
+
+
+def _next_title_history(prior: _PriorMeta, new_title: str, recorded_at: str) -> list[dict]:
+    """変わった投稿タイトルを古い順で返す。最新と同じ末尾は外す。"""
+    history = [dict(item) for item in prior.title_history]
+    old = _norm_title(prior.title)
+    new = _norm_title(new_title)
+    if old and old != new and (not history or history[-1].get("title") != old):
+        history.append({"title": old, "recorded_at": recorded_at})
+    if history and history[-1].get("title") == new:
+        history.pop()
+    return history
+
+
+def _next_revisions(
+    prior: _PriorContent | None,
+    new_title: str,
+    new_text: str,
+    recorded_at: str,
+) -> list[dict]:
+    """変わったタイトルと本文を古い順で返す。最新と同じ末尾は外す。"""
+    revisions = [dict(item) for item in (prior.revisions if prior is not None else ())]
+    if prior is not None:
+        old_title = _norm_title(prior.title)
+        old_text = prior.text if prior.text.strip() else ""
+        title_changed = old_title != _norm_title(new_title)
+        text_changed = old_text.strip() != new_text.strip()
+        if (title_changed or text_changed) and (title_changed or old_text):
+            if not revisions or not _revision_matches(revisions[-1], old_title, old_text):
+                entry: dict = {"recorded_at": recorded_at}
+                if old_title:
+                    entry["title"] = old_title
+                if old_text:
+                    entry["text"] = old_text
+                revisions.append(entry)
+    while revisions and _revision_matches(revisions[-1], new_title, new_text):
+        revisions.pop()
+    return revisions
 
 
 def _visible_contents(info: PostInfo) -> list[PostContent]:
@@ -919,6 +1049,11 @@ def _attach_text(entry: dict, text: str, source: str) -> None:
         return
     entry["text"] = text
     entry["text_source"] = source
+
+
+def _attach_revisions(entry: dict, revisions: list[dict]) -> None:
+    if revisions:
+        entry["revisions"] = revisions
 
 
 def _current_file_payload(output_dir: Path, media: MediaFile, dest: Path) -> dict:

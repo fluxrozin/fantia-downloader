@@ -21,7 +21,7 @@ from typing import Iterable, TextIO
 
 logger = logging.getLogger(__name__)
 
-_VIEWER_VERSION = 10
+_VIEWER_VERSION = 11
 _IGNORED_LOCAL_NAMES = frozenset({"thumbs.db", "ehthumbs.db"})
 _THUMB_EDGE = 480
 _THUMB_QUALITY = 75
@@ -304,7 +304,6 @@ def _build_post(
     cover: str | None = None
     video_cover = False
     thumb_names: set[str] = set()
-    texts: list[str] = []
     content_flags: list[bool] = []
     for content in meta.get("contents") or []:
         if not isinstance(content, dict):
@@ -368,9 +367,8 @@ def _build_post(
                 entry["width"], entry["height"] = pixels
             files_out.append(entry)
         text = str(content.get("text") or "")
-        if text.strip():
-            texts.append(text)
-        if not text.strip() and not files_out:
+        revisions = _clean_revisions(content.get("revisions"))
+        if not text.strip() and not files_out and not revisions:
             continue
         content_flags.append(
             _content_is_complete(post_dir, files_out)
@@ -383,6 +381,8 @@ def _build_post(
         }
         if text.strip():
             content_entry["text"] = text
+        if revisions:
+            content_entry["revisions"] = revisions
         contents_out.append(content_entry)
 
     contents_out.sort(key=lambda item: item["content_id"] != "post-body")
@@ -395,6 +395,9 @@ def _build_post(
         "complete": post_complete,
         "contents": contents_out,
     }
+    title_history = _clean_title_history(meta.get("title_history"))
+    if title_history:
+        payload["title_history"] = title_history
     catalog_entry = {
         "id": post_id,
         "title": payload["title"],
@@ -403,7 +406,7 @@ def _build_post(
         "video_cover": video_cover,
         "images": images,
         "videos": videos,
-        "text": _search_text(texts),
+        "text": _search_blob(meta),
         "fanclub_name": str(meta.get("fanclub_name") or ""),
         "complete": post_complete,
         **_catalog_stats(meta),
@@ -459,11 +462,6 @@ def _reuse_post(
             images += 1
         elif kind in {"video", "video_try", "video_external"}:
             videos += 1
-    texts = [
-        str(content.get("text") or "")
-        for content in meta.get("contents") or []
-        if isinstance(content, dict) and str(content.get("text") or "").strip()
-    ]
     entry = {
         "id": post_id,
         "title": str(payload.get("title") or ""),
@@ -472,7 +470,7 @@ def _reuse_post(
         "video_cover": video_cover,
         "images": images,
         "videos": videos,
-        "text": _search_text(texts),
+        "text": _search_blob(meta),
         "fanclub_name": str(meta.get("fanclub_name") or ""),
         "complete": bool(payload.get("complete")),
         **_catalog_stats(meta),
@@ -629,6 +627,68 @@ def _search_text(texts: list[str]) -> str:
     return _WHITESPACE_RE.sub(" ", merged).strip()
 
 
+def _search_blob(meta: dict) -> str:
+    """最新の本文に、変更前のタイトルと本文を足した検索用文字列。"""
+    texts: list[str] = []
+    for content in meta.get("contents") or []:
+        if not isinstance(content, dict):
+            continue
+        text = str(content.get("text") or "")
+        if text.strip():
+            texts.append(text)
+        for revision in _clean_revisions(content.get("revisions")):
+            title = str(revision.get("title") or "")
+            if title:
+                texts.append(title)
+            old = str(revision.get("text") or "")
+            if old.strip():
+                texts.append(old)
+    for item in _clean_title_history(meta.get("title_history")):
+        texts.append(str(item["title"]))
+    return _search_text(texts)
+
+
+def _clean_title_history(raw: object) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    cleaned: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title or title == "post-body":
+            continue
+        entry = {"title": title}
+        recorded_at = item.get("recorded_at")
+        if isinstance(recorded_at, str) and recorded_at.strip():
+            entry["recorded_at"] = recorded_at.strip()
+        cleaned.append(entry)
+    return cleaned
+
+
+def _clean_revisions(raw: object) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    cleaned: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        entry: dict = {}
+        title = str(item.get("title") or "").strip()
+        text = item.get("text")
+        if title and title != "post-body":
+            entry["title"] = title
+        if isinstance(text, str) and text.strip():
+            entry["text"] = text
+        if "title" not in entry and "text" not in entry:
+            continue
+        recorded_at = item.get("recorded_at")
+        if isinstance(recorded_at, str) and recorded_at.strip():
+            entry["recorded_at"] = recorded_at.strip()
+        cleaned.append(entry)
+    return cleaned
+
+
 def _text_post(post_id: str, meta: dict) -> dict:
     """texts.json の投稿1件。空のタイトルと空白だけの本文は省く。
 
@@ -656,12 +716,16 @@ def _text_post(post_id: str, meta: dict) -> dict:
         if content_id:
             present.add(content_id)
     contents.sort(key=lambda item: item["content_id"] != "post-body")
-    return {
+    post = {
         "id": post_id,
         "title": str(meta.get("title") or ""),
         "posted_at": str(meta.get("posted_at") or ""),
         "contents": contents,
     }
+    title_history = _clean_title_history(meta.get("title_history"))
+    if title_history:
+        post["title_history"] = title_history
+    return post
 
 
 def _text_content(content: dict) -> dict | None:
@@ -671,8 +735,9 @@ def _text_content(content: dict) -> dict | None:
         title = ""
     text = str(content.get("text") or "")
     kind = str(content.get("kind") or "")
+    revisions = _clean_revisions(content.get("revisions"))
     marked = kind in _TEXT_KINDS
-    if not title and not text.strip() and not marked:
+    if not title and not text.strip() and not marked and not revisions:
         return None
     item: dict = {"content_id": str(content.get("content_id") or "")}
     if title:
@@ -681,22 +746,27 @@ def _text_content(content: dict) -> dict | None:
         item["text"] = text
     if marked:
         item["kind"] = kind
+    if revisions:
+        item["revisions"] = revisions
     return item
 
 
 def _render_texts(fanclub_id: str, fanclub_name: str, posts: list[dict]) -> str:
+    rendered: list[dict] = []
+    for item in posts:
+        post = {
+            "id": item["id"],
+            "title": item["title"],
+            "posted_at": item["posted_at"],
+            "contents": item["contents"],
+        }
+        if item.get("title_history"):
+            post["title_history"] = item["title_history"]
+        rendered.append(post)
     payload = {
         "fanclub_id": fanclub_id,
         "fanclub_name": fanclub_name,
-        "posts": [
-            {
-                "id": item["id"],
-                "title": item["title"],
-                "posted_at": item["posted_at"],
-                "contents": item["contents"],
-            }
-            for item in posts
-        ],
+        "posts": rendered,
     }
     return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
